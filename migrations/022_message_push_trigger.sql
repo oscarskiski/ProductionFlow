@@ -1,4 +1,6 @@
 -- Migration 022: fire the send-push Edge Function whenever a message is posted.
+-- SUPERSEDED by scripts/sql/04_secure_push.sql (the trigger now sends a Vault
+-- secret instead of the anon key). Kept for history only - do not run.
 -- A database trigger (via pg_net) is more reliable than the dashboard Webhook
 -- UI. Run once in the Supabase SQL editor.
 
@@ -14,8 +16,8 @@ begin
     url := 'https://oevjemzjuorbcklkxity.supabase.co/functions/v1/send-push',
     headers := jsonb_build_object(
       'Content-Type', 'application/json',
-      'apikey', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9ldmplbXpqdW9yYmNrbGt4aXR5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg1MzY2ODQsImV4cCI6MjA5NDExMjY4NH0.Nzo1PVBVS6rXrizPLT3Y3A0RFU_uCPnsBq0UJaUbT9c',
-      'Authorization', 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9ldmplbXpqdW9yYmNrbGt4aXR5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg1MzY2ODQsImV4cCI6MjA5NDExMjY4NH0.Nzo1PVBVS6rXrizPLT3Y3A0RFU_uCPnsBq0UJaUbT9c'
+      'apikey', '<anon key removed>',
+      'Authorization', 'Bearer <anon key removed>'
     ),
     body := jsonb_build_object('record', row_to_json(NEW))
   );
