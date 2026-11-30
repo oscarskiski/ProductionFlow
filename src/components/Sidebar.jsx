@@ -21,7 +21,6 @@ import {
   Loader2,
   GitMerge,
   Coins,
-  Trees,
   Gauge,
 } from 'lucide-react'
 
@@ -43,7 +42,6 @@ const iconMap = {
   options: SlidersHorizontal,
   merge: GitMerge,
   coins: Coins,
-  trees: Trees,
   gauge: Gauge,
 }
 
@@ -296,8 +294,6 @@ const sections = [
       { id: 'week', to: '/week', label: 'Week Plan', icon: 'cal' },
       { id: 'sched', to: '/schedule', label: 'Schedule', icon: 'wave' },
       { id: 'drum', to: '/constraint', label: 'The Constraint', icon: 'gauge', roles: ['Boss', 'Manager'] },
-      // Wood Conveyor hidden 2026-07-16 — re-enable by uncommenting (screen/code still intact)
-      // { id: 'wood', to: '/wood-conveyor', label: 'Wood Conveyor', icon: 'trees', roles: ['Boss', 'Manager'] },
     ],
   },
   {

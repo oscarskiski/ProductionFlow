@@ -1,4 +1,5 @@
 import { supabase } from './supabase'
+import { ACTIVE_DEPARTMENTS, isActiveDept } from './departments'
 
 // Mon–Thu = 515 effective minutes, Fri = 325. Average across a 5-day week:
 //   (515*4 + 325) / 5 = 477 min/day. Used to convert bottleneck minutes →
@@ -99,6 +100,9 @@ export function isoWeekDayToDate(year, week, day) {
 // Map<code, Array<{ machine_name, secs_per_unit, setup_time }>>, where
 // secs_per_unit = seconds_per_part × qty_per_unit (so multiplying by order qty
 // gives the per-machine seconds for that order).
+// Steel factory only: parts and steps of inactive departments are skipped,
+// using the same rules as filterToActive() so this server-side path agrees
+// with the cached routings.
 export async function fetchRoutings(productCodes) {
   if (!productCodes.length) return new Map()
   const uniq = [...new Set(productCodes)]
@@ -113,11 +117,12 @@ export async function fetchRoutings(productCodes) {
   const productIds = products.map((p) => p.id)
 
   const { data: parts, error: ptErr } = await supabase
-    .from('parts').select('id, product_id, qty_per_unit').in('product_id', productIds)
+    .from('parts').select('id, product_id, qty_per_unit, department').in('product_id', productIds)
   if (ptErr) throw new Error(`Parts lookup: ${ptErr.message}`)
-  if (!parts || parts.length === 0) return empty
-  const partInfo = new Map(parts.map((p) => [p.id, { productId: p.product_id, qpu: p.qty_per_unit ?? 1 }]))
-  const partIds = parts.map((p) => p.id)
+  const activeParts = (parts || []).filter((p) => isActiveDept(p.department))
+  if (activeParts.length === 0) return empty
+  const partInfo = new Map(activeParts.map((p) => [p.id, { productId: p.product_id, qpu: p.qty_per_unit ?? 1 }]))
+  const partIds = activeParts.map((p) => p.id)
 
   const { data: steps, error: stErr } = await supabase
     .from('machine_steps').select('part_id, machine_name, alt_machine_names, seconds_per_part, setup_time').in('part_id', partIds)
@@ -130,17 +135,24 @@ export async function fetchRoutings(productCodes) {
   const stepMachineNames = new Set()
   for (const s of steps || []) if (s.machine_name) stepMachineNames.add(s.machine_name)
   let setupByMachineName = new Map()
+  // Names of inactive-department machines — their steps are dropped.
+  let hiddenMachineNames = new Set()
   if (stepMachineNames.size > 0) {
     const { data: mRows, error: mErr } = await supabase
-      .from('machines').select('name, setup_time_min').in('name', [...stepMachineNames])
+      .from('machines').select('name, setup_time_min, department').in('name', [...stepMachineNames])
     if (mErr) throw new Error(`Machines setup lookup: ${mErr.message}`)
-    setupByMachineName = new Map((mRows || []).map((m) => [m.name, m.setup_time_min || 0]))
+    const activeRows = (mRows || []).filter((m) => ACTIVE_DEPARTMENTS.includes(m.department))
+    setupByMachineName = new Map(activeRows.map((m) => [m.name, m.setup_time_min || 0]))
+    hiddenMachineNames = new Set(
+      (mRows || []).filter((m) => !ACTIVE_DEPARTMENTS.includes(m.department)).map((m) => m.name),
+    )
   }
 
   const routings = empty
   for (const s of steps || []) {
     const part = partInfo.get(s.part_id)
     if (!part) continue
+    if (hiddenMachineNames.has(s.machine_name)) continue
     const code = codeById.get(part.productId)
     if (!code) continue
     const effSetup = (s.setup_time && s.setup_time > 0)
@@ -162,8 +174,8 @@ export async function fetchRoutings(productCodes) {
 
 // Same as fetchRoutings but buckets each product's routing by the department
 // of each step's machine. Returns Map<code, Map<dept, routing[]>>. Used by
-// the two-track scheduler so each side (steel base, wood top) gets its own
-// bottleneck and prod_week walking back from the same dispatch date.
+// the per-dept track scheduler so each dept gets its own bottleneck and
+// prod_week walking back from the same dispatch date.
 export async function fetchRoutingsByDept(productCodes) {
   if (!productCodes.length) return new Map()
   const uniq = [...new Set(productCodes)]
@@ -178,7 +190,11 @@ export async function fetchRoutingsByDept(productCodes) {
     const { data: machines, error } = await supabase
       .from('machines').select('name, department').in('name', [...machineNames])
     if (error) throw new Error(`Machines lookup: ${error.message}`)
-    deptByMachine = new Map((machines || []).map((m) => [m.name, m.department || 'other']))
+    deptByMachine = new Map(
+      (machines || [])
+        .filter((m) => ACTIVE_DEPARTMENTS.includes(m.department))
+        .map((m) => [m.name, m.department]),
+    )
   }
 
   const result = new Map()
@@ -381,7 +397,7 @@ export async function scheduleAndWrite(orders, onProgress = () => {}) {
     for (const [dept, deptRouting] of deptMap) {
       if (!deptRouting || deptRouting.length === 0) continue
       // Pass the dept as the order's "department" so scheduleOne picks the
-      // right buffer (steel buffer for steel side, wood for wood side).
+      // right buffer for that dept.
       const trackOrder = { ...o, department: dept }
       const r = scheduleOne(trackOrder, deptRouting, config.bufferDaysByDept, config.holidays)
       if (!r) continue
@@ -418,9 +434,11 @@ export async function scheduleAndWrite(orders, onProgress = () => {}) {
       prod_day: earliest.day,
     })
 
+    // Only steel / dispatch tracks are stored ('other' = steps on machines
+    // missing from the machines table; they still count towards prod_week).
     if (o.id) {
       for (const t of orderTracks) {
-        trackRows.push({ order_id: o.id, ...t })
+        if (ACTIVE_DEPARTMENTS.includes(t.department)) trackRows.push({ order_id: o.id, ...t })
       }
     }
   }
@@ -440,13 +458,15 @@ export async function scheduleAndWrite(orders, onProgress = () => {}) {
 
   // 2. Persist per-dept tracks (preserves any existing status/started_at/
   //    completed_at so a re-schedule of an in-progress order doesn't wipe
-  //    its tracking state).
+  //    its tracking state). Only active-department tracks are read, so the
+  //    cleanup below never deletes the hidden inactive-department tracks.
   if (trackRows.length > 0) {
     const affectedOrderIds = [...new Set(trackRows.map((t) => t.order_id))]
     const { data: existing, error: exErr } = await supabase
       .from('order_tracks')
       .select('id, order_id, department, status, started_at, completed_at')
       .in('order_id', affectedOrderIds)
+      .in('department', ACTIVE_DEPARTMENTS)
     if (exErr) throw new Error(`Loading existing tracks: ${exErr.message}`)
     const existingByKey = new Map(
       (existing || []).map((t) => [`${t.order_id}::${t.department}`, t]),

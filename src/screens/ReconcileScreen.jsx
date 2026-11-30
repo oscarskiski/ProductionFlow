@@ -17,7 +17,7 @@ import {
 import { bottleneckMinutes, recalculateAll } from '../lib/scheduling'
 
 const DEPT_LABEL = {
-  steel: 'Steel', wood: 'Wood', upholstery: 'Upholstery', dispatch: 'Dispatch', other: 'Other',
+  steel: 'Steel', dispatch: 'Dispatch', other: 'Other',
 }
 
 const styles = `

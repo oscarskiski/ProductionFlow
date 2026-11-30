@@ -1,4 +1,5 @@
 import { supabase } from './supabase'
+import { ACTIVE_DEPARTMENTS } from './departments'
 
 // South African public holidays for 2026 (gazetted dates). When a holiday
 // falls on a Sunday the Public Holidays Act automatically grants the
@@ -19,7 +20,7 @@ const SA_HOLIDAYS_2026 = [
   { date: '2026-12-26', name: 'Day of Goodwill' },
 ]
 
-const KNOWN_DEPARTMENTS = ['steel', 'wood', 'upholstery', 'dispatch']
+const KNOWN_DEPARTMENTS = ACTIVE_DEPARTMENTS
 const DEFAULT_BUFFER_DAYS = 3
 
 // ---------- holidays ----------

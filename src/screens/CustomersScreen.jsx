@@ -5,8 +5,6 @@ import TopbarActions from '../components/TopbarActions'
 import { canEdit } from '../lib/auth'
 import {
   Hammer,
-  Scissors,
-  Activity,
   Truck,
   Grid,
   List,
@@ -35,8 +33,6 @@ import {
 
 const iconMap = {
   hammer: Hammer,
-  saw: Scissors,
-  thread: Activity,
   truck: Truck,
   grid: Grid,
   list: List,
@@ -292,8 +288,6 @@ export default function CustomersScreen() {
             <div className="dept-tabs">
               <button className="dept-tab" aria-pressed={dept === 'all'} onClick={() => setDept('all')}><I n="grid" s={12} /> All Depts</button>
               <button className="dept-tab" aria-pressed={dept === 'steel'} onClick={() => setDept('steel')}><I n="hammer" s={12} /> Steel</button>
-              <button className="dept-tab" aria-pressed={dept === 'wood'} onClick={() => setDept('wood')}><I n="saw" s={12} /> Wood</button>
-              <button className="dept-tab" aria-pressed={dept === 'uphol'} onClick={() => setDept('uphol')}><I n="thread" s={12} /> Upholstery</button>
               <button className="dept-tab" aria-pressed={dept === 'disp'} onClick={() => setDept('disp')}><I n="truck" s={12} /> Dispatching</button>
             </div>
           </div>

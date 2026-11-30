@@ -5,8 +5,6 @@ const SESSION_KEY = 'elmos.session.v1'
 // LoginScreen uses 'dispatching'; DB stores 'dispatch'. Translate at boundary.
 const LOGIN_DEPT_TO_DB = {
   steel: 'steel',
-  wood: 'wood',
-  upholstery: 'upholstery',
   dispatching: 'dispatch',
 }
 
@@ -102,8 +100,6 @@ export function canEdit(role) {
 export function deptLabel(dbName) {
   switch (dbName) {
     case 'steel': return 'Steel Dept'
-    case 'wood': return 'Wood Dept'
-    case 'upholstery': return 'Upholstery Dept'
     case 'dispatch': return 'Dispatch Dept'
     default: return '—'
   }

@@ -22,14 +22,12 @@ const AppDataContext = createContext(null)
 
 const ORDER_COLS = 'id, kwitasie_nr, qty, qty_done, status, product_code, customer_code, department, due_date, prod_week, prod_day, send_week, send_day, description, priority_rank, ord_nr, "group", wood_type, notes, needs_review, original_item_code, ready_for_dispatch_at, shipped_at, baseline_prod_week, baseline_prod_day, reschedule_count, last_rescheduled_at, split_group, batch_index, batch_count'
 
-// Parse the order's Group column into every dept the order touches.
-// A "Chair, ST" / "Furn & St" Group lands the order on BOTH Wood and Steel
-// because every keyword present contributes a dept independently. Group is
-// the ONLY signal here — no description / product-code heuristics. Edit the
-// pattern lists below when a new keyword shows up.
-const WOOD_PATTERN = /chair|chr|cnc|finish|frn|furn|moulder/
+// Parse the order's Group column into every dept the order touches. Steel
+// factory only: "Frn & St", "Chr & St", "CNC & St", "Steel" all land on
+// Steel; a "disp" keyword adds Dispatching. Any other non-blank Group defaults
+// to Steel. Group is the ONLY signal here — no description / product-code
+// heuristics.
 const STEEL_PATTERN = /\bst\b|steel/
-const UPHOL_PATTERN = /uphol/
 const DISP_PATTERN = /disp/
 
 function detectDepartments(group) {
@@ -37,11 +35,9 @@ function detectDepartments(group) {
   if (!g) return []
   if (g === 'other') return ['other']
   const depts = []
-  if (WOOD_PATTERN.test(g)) depts.push('wood')
   if (STEEL_PATTERN.test(g)) depts.push('steel')
-  if (UPHOL_PATTERN.test(g)) depts.push('upholstery')
   if (DISP_PATTERN.test(g)) depts.push('dispatch')
-  return depts
+  return depts.length > 0 ? depts : ['steel']
 }
 
 function FullScreenLoader() {
@@ -113,10 +109,10 @@ export function AppDataProvider({ children }) {
     setError(null)
     try {
       // Paginated full-table load. PostgREST caps an un-ranged select at
-      // ~1000 rows by default, which silently truncated machine_steps once the
-      // wood parts map landed (~3600 steps → only the first 1000 reached the
-      // cache, so most products showed "0 steps"). Walk 1000-row pages until
-      // the response comes back short.
+      // ~1000 rows by default, which silently truncated machine_steps once
+      // the table grew past that (only the first 1000 reached the cache, so
+      // most products showed "0 steps"). Walk 1000-row pages until the
+      // response comes back short.
       const loadAll = async (table, cols) => {
         const PAGE = 1000
         let all = []
@@ -134,15 +130,9 @@ export function AppDataProvider({ children }) {
 
       const [oData, pData, ptData, msData, mData, cData, eData, hData, bData, fData, schData, otData] = await Promise.all([
         loadAll('orders', ORDER_COLS),
-        loadAll('products', 'id, code, description, "group", department, default_priority, folder_id, abbreviations, is_dispatch_only, wood_day_overrides'),
+        loadAll('products', 'id, code, description, "group", department, default_priority, folder_id, abbreviations, is_dispatch_only'),
         loadAll('parts', 'id, product_id, name, qty_per_unit, length, width, thickness, material_code, part_priority, is_assembly, department'),
-        // wood_day_offset arrives with migration 024 — tolerate its absence so
-        // the app still loads (and saves) before that migration is run.
-        loadAll('machine_steps', 'id, part_id, sequence, machine_name, alt_machine_names, seconds_per_part, setup_time, wood_day_offset')
-          .catch((err) => {
-            console.warn('[AppDataContext] machine_steps.wood_day_offset missing (run migration 024?):', err.message)
-            return loadAll('machine_steps', 'id, part_id, sequence, machine_name, alt_machine_names, seconds_per_part, setup_time')
-          }),
+        loadAll('machine_steps', 'id, part_id, sequence, machine_name, alt_machine_names, seconds_per_part, setup_time'),
         loadAll('machines', '*'),
         loadAll('customers', 'id, code, name'),
         // Employees (and their PINs) are no longer readable from the browser;
@@ -168,7 +158,7 @@ export function AppDataProvider({ children }) {
         { data: hData }, { data: bData }, { data: fData }, { data: schData },
         { data: otData },
       ]
-      // Steel factory only: hide wood / upholstery rows (see lib/departments).
+      // Steel factory only: hide inactive-department rows (see lib/departments).
       const active = filterToActive({
         machines: m.data || [], parts: pt.data || [], machineSteps: ms.data || [],
         products: p.data || [], orders: o.data || [], folders: f.data || [],
@@ -320,14 +310,16 @@ export function AppDataProvider({ children }) {
   // the affected dates without round-tripping. queuedDates: array of YYYY-MM-DD
   // strings whose existing queued rows were just deleted on the server.
   // newRows: the freshly inserted rows (server-shape; we re-load lightweight
-  // ids/columns instead of full re-fetch).
+  // ids/columns instead of full re-fetch). Rows on machines the cache hides
+  // (inactive departments) are dropped, same as on load.
   const applyScheduleRegenerate = useCallback((queuedDates, newRows) => {
+    const machineIds = new Set(machines.map((m) => m.id))
     setSchedule((prev) => {
       const dropSet = new Set(queuedDates)
       const keep = prev.filter((r) => !(r.status === 'queued' && dropSet.has(r.scheduled_date)))
-      return [...keep, ...newRows]
+      return [...keep, ...newRows.filter((r) => machineIds.has(r.machine_id))]
     })
-  }, [])
+  }, [machines])
 
   // Same idea but keyed by order_id — used by Schedule's Regenerate, which
   // wipes queued rows for the regenerated orders (including overflow rows
@@ -449,15 +441,14 @@ export function AppDataProvider({ children }) {
     // in qty_per_unit so callers only need to multiply by order qty.
     const routingByCode = new Map()
     // Per-dept routings — same shape but bucketed by the machine's department.
-    // Coffee table example: routingByCodeByDept.get('Coffee Table').get('steel')
-    // returns just the steel base's steps; .get('wood') returns just the top.
-    // Enables two-track scheduling: each dept gets its own bottleneck +
-    // prod_week walking back from the same dispatch date.
+    // routingByCodeByDept.get('Coffee Table').get('steel') returns just the
+    // steel steps. Enables per-dept tracks: each dept gets its own
+    // bottleneck + prod_week walking back from the same dispatch date.
     const routingByCodeByDept = new Map()
     // Parallel map: product code → Set of departments touched by its routing.
-    // A mixed Frn & St product ends up with {'wood','steel'} so its orders
-    // surface on both Priority tabs even though the order row only has one
-    // `department` value.
+    // A product with steel and dispatch steps ends up with {'steel','dispatch'}
+    // so its orders surface on both tabs even though the order row only has
+    // one `department` value.
     const deptsByCode = new Map()
     for (const p of products) {
       routingByCode.set(p.code, [])
@@ -558,7 +549,7 @@ export function AppDataProvider({ children }) {
   }, [orders, schedule, lookups])
 
   // Stored tracks by order id (Phase 2). Each value is a Map<dept, trackRow>
-  // so screens can pick the steel/wood/etc. track without scanning.
+  // so screens can pick the steel/dispatch track without scanning.
   const tracksByOrderId = useMemo(() => {
     const m = new Map()
     for (const t of orderTracks) {

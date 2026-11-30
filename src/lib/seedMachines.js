@@ -28,60 +28,6 @@ export const STEEL_MACHINES = [
   'Welder Kelvin',
 ]
 
-// Canonical Wood-department machine list (Roberto's dept — CNC, saws, sanders,
-// clamps, assembly stations, etc.).
-export const WOOD_MACHINES = [
-  'Band Saw Centauro',
-  'Band Saw Duplex',
-  'Chair Assembly 1',
-  'Chair Assembly 2',
-  'Clamp A frame',
-  'Clamp Book',
-  'Clamp Taylor 12',
-  'Clamp Taylor 6',
-  'Clamp Vertical',
-  'CNC Biese Klever 1',
-  'CNC Biese Klever 2',
-  'CNC Double Jet',
-  'CNC Sharp',
-  'CNC Sintisi',
-  'CNC Venture 2',
-  'Furn Assembly 1',
-  'Furn Assembly 2',
-  'Lathe Intorex',
-  'Linear Shaper FC4',
-  'Linear Shaper FC6',
-  'Moulder Unimat 500',
-  'Planer Surface',
-  'Putklamp',
-  'Sander Edge Sander',
-  'Sander Lathe',
-  'Sander Orbital 150 Manual',
-  'Sander Orbital 150 Semi Auto',
-  'Sander Orbital 200 Semi Auto',
-  'Sander Prep',
-  'Sander Sanding Line',
-  'Sander Top & Bot 2C2L',
-  'Sander Vertical',
-  'Sander Waterfall',
-  'Sander Widebelts SCM',
-  'Sander Widebelts Viet',
-  'Sanding Manual',
-  'Saw Cut-off T350',
-  'Saw Double Cut-Off Friulmac',
-  'Saw Panel Saw',
-  'Saw Straight Line 1',
-  'Saw Straight Line 2',
-  'Saw Straight Line 3',
-  'Saw Up Cut',
-  'Saw Up Cut Tigerstop',
-  'Saw Wintersteiger',
-  'Seat Shaper',
-  'Tenoner TSD',
-  'Top & Bottom (L)',
-  'Top & Bottom (S)',
-]
-
 // Look up a machine by (name, department); if absent, insert and return it.
 // `extra` may include optional columns (color, area, bottleneck) — only
 // included in the payload if the caller passed them, so seedMachines() can
@@ -102,7 +48,6 @@ async function insertIfMissing(name, department, extra = {}) {
   if (extra.area != null) payload.area = extra.area
   if (extra.bottleneck != null) payload.bottleneck = extra.bottleneck
   if (extra.setup_time_min != null) payload.setup_time_min = Math.max(0, Number(extra.setup_time_min) || 0)
-  if (extra.wood_day != null) payload.wood_day = Math.max(0, Math.min(4, Number(extra.wood_day) || 0))
 
   const { data, error } = await supabase
     .from('machines')
@@ -113,16 +58,14 @@ async function insertIfMissing(name, department, extra = {}) {
   return { row: data, inserted: true }
 }
 
-// Seed all known machines for every department. Idempotent.
+// Seed all known steel machines. Idempotent.
 // onProgress({ current, total, name, department }) fires after each row.
 export async function seedMachines(onProgress = () => {}) {
   const result = {
     steel: { added: 0, skipped: 0 },
-    wood: { added: 0, skipped: 0 },
   }
   const plan = [
     ...STEEL_MACHINES.map(name => ({ name, department: 'steel' })),
-    ...WOOD_MACHINES.map(name => ({ name, department: 'wood' })),
   ]
   let processed = 0
   for (const m of plan) {
@@ -162,7 +105,7 @@ export async function addMachine(name, department, opts = {}) {
   await supabase.from('machines').update({ display_order: nextPos }).eq('id', row.id)
   const { data, error } = await supabase
     .from('machines')
-    .select('id, name, department, color, area, bottleneck, active, display_order, setup_time_min, rate_per_hour, wood_day')
+    .select('id, name, department, color, area, bottleneck, active, display_order, setup_time_min, rate_per_hour')
     .eq('id', row.id)
     .single()
   if (error) return row
@@ -192,7 +135,7 @@ export async function updateMachine(id, patch) {
     .from('machines')
     .update(patch)
     .eq('id', id)
-    .select('id, name, department, color, area, bottleneck, active, display_order, setup_time_min, rate_per_hour, wood_day')
+    .select('id, name, department, color, area, bottleneck, active, display_order, setup_time_min, rate_per_hour')
     .single()
   if (error) throw new Error(`Updating machine: ${error.message}`)
   return data

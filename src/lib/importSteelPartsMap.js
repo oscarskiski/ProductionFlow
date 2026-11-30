@@ -5,7 +5,7 @@ import { parseCSV, readFile } from './importCSV'
 //
 //   Product;Part Name;Qty;Step 1;Sec;Step 2;Sec; ... Step 5;Sec
 //
-// Same shape as the wood map but with 5 step pairs instead of 13. Every
+// Up to 5 step pairs per part. Every
 // product is tagged department='steel'. Parts whose name contains "assembly"
 // (case-insensitive, trimmed) are flagged is_assembly=true — the scheduler
 // then holds them back until every non-assembly part of the same order has
@@ -144,7 +144,7 @@ export async function importSteelPartsMap(file, onProgress = () => {}) {
   result.partsUpserted = partsPayload.length
 
   // Fetch part ids in tight chunks (PostgREST caps each response at 1000 rows
-  // by default — see the wood importer for the back-story).
+  // by default).
   const partIdByKey = new Map()
   const allProductIds = [...productIdByCode.values()]
   for (const idChunk of chunk(allProductIds, 25)) {

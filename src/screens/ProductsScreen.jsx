@@ -8,8 +8,9 @@ import { canEdit } from '../lib/auth'
 import { createFolder, updateFolder, deleteFolder, moveProductToFolder } from '../lib/folders'
 import { createProductWithParts, updateProductWithParts, deleteProduct } from '../lib/saveProduct'
 import { removeAbbreviation, mergeStubIntoProduct } from '../lib/reconcile'
+import { isActiveDept } from '../lib/departments'
 import {
-  Hammer, Scissors, Activity, Truck, Grid, Search, ChevronRight, X, Factory, Trash2, Box,
+  Hammer, Truck, Grid, Search, ChevronRight, X, Factory, Trash2, Box,
   Folder, FolderPlus, Plus, Minus, Save, FolderOpen, Edit2,
 } from 'lucide-react'
 
@@ -20,16 +21,12 @@ import {
 const DEPT_TABS = [
   { id: 'all', label: 'All Depts', Icon: Grid },
   { id: 'steel', label: 'Steel', Icon: Hammer },
-  { id: 'wood', label: 'Wood', Icon: Scissors },
-  { id: 'upholstery', label: 'Upholstery', Icon: Activity },
   { id: 'dispatch', label: 'Dispatching', Icon: Truck },
   { id: 'other', label: 'Other', Icon: Box },
 ]
 
 const FORM_DEPT_OPTIONS = [
   { id: 'steel', label: 'Steel' },
-  { id: 'wood', label: 'Wood' },
-  { id: 'upholstery', label: 'Upholstery' },
   { id: 'dispatch', label: 'Dispatch' },
 ]
 
@@ -201,8 +198,6 @@ html, body { margin:0; padding:0; min-height: 100vh; font-family: 'Inter', -appl
 .editor-dept-tab:hover { background: var(--surface); color: var(--ink); }
 .editor-dept-tab.active { background: var(--surface); color: var(--navy); border-color: var(--navy); box-shadow: 0 0 0 2px var(--navy-soft); }
 .editor-dept-tab.dept-steel.active { color: var(--blue); border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-soft); }
-.editor-dept-tab.dept-wood.active { color: var(--green); border-color: var(--green); box-shadow: 0 0 0 2px var(--green-soft); }
-.editor-dept-tab.dept-upholstery.active { color: var(--amber); border-color: var(--amber); box-shadow: 0 0 0 2px var(--amber-soft); }
 .editor-dept-tab.dept-dispatch.active { color: var(--purple); border-color: var(--purple); box-shadow: 0 0 0 2px var(--purple-soft); }
 .editor-dept-tab .count { font-weight: 600; opacity: 0.7; margin-left: 1px; letter-spacing: 0; text-transform: none; font-size: 10px; }
 .editor-dept-tab .x {
@@ -249,8 +244,8 @@ html, body { margin:0; padding:0; min-height: 100vh; font-family: 'Inter', -appl
 .part-group { padding: 14px 16px; }
 .part-group + .part-group { border-top: 1px solid var(--hairline); }
 
-/* Department divider between parts in the editor — separates the wood-side
-   parts from the steel-side parts on a two-track product so the user can
+/* Department divider between parts in the editor — separates the steel
+   parts from the dispatch parts on a two-track product so the user can
    see at a glance which side each part belongs to. */
 .dept-divider {
   display: flex; align-items: center; gap: 10px;
@@ -268,8 +263,6 @@ html, body { margin:0; padding:0; min-height: 100vh; font-family: 'Inter', -appl
   font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
 }
 .dept-divider .pill.steel { background: var(--blue-soft); color: var(--blue); }
-.dept-divider .pill.wood { background: var(--green-soft); color: var(--green); }
-.dept-divider .pill.upholstery { background: var(--amber-soft); color: var(--amber); }
 .dept-divider .pill.dispatch { background: var(--purple-soft); color: var(--purple); }
 .dept-divider .pill.unrouted { background: var(--surface); color: var(--ink-3); border: 1px dashed var(--hairline-2); }
 .dept-divider .rule { flex: 1; height: 1px; background: var(--hairline); }
@@ -286,13 +279,7 @@ html, body { margin:0; padding:0; min-height: 100vh; font-family: 'Inter', -appl
 
 /* Steps list inside a part — 3-column grid, each step a self-contained tile */
 .steps { margin-top: 14px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; padding-left: 4px; }
-.step-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto auto auto; gap: 8px; align-items: start; padding: 8px 10px; background: var(--surface-2); border: 1px solid var(--hairline); border-radius: 12px; }
-.step-row .day-pick { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; margin-top: 1px; }
-.step-row .day-pick .day-label { font-size: 8px; font-weight: 700; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.06em; }
-.step-row .day-pick select { font: inherit; font-size: 11px; font-weight: 600; padding: 5px 6px; border-radius: 8px; border: 1px solid var(--hairline-2); background: var(--surface); color: var(--ink); outline: 0; cursor: pointer; }
-.step-row .day-pick select:focus { border-color: var(--green, #3a9d5a); box-shadow: 0 0 0 2px rgba(58,157,90,0.12); }
-.step-row .day-pick.pinned select { border-color: var(--green, #3a9d5a); color: var(--green, #3a9d5a); background: var(--green-soft); }
-.step-row .day-spacer { width: 1px; }
+.step-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto auto; gap: 8px; align-items: start; padding: 8px 10px; background: var(--surface-2); border: 1px solid var(--hairline); border-radius: 12px; }
 .step-row .num { width: 20px; height: 20px; border-radius: 50%; background: var(--amber-soft); color: var(--amber); font-size: 10px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; margin-top: 4px; }
 .step-row .machines { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .step-row .machine-pick { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: center; }
@@ -410,8 +397,6 @@ html, body { margin:0; padding:0; min-height: 100vh; font-family: 'Inter', -appl
 .prod-head .depts-cell { display: inline-flex; gap: 4px; flex-wrap: wrap; align-items: center; }
 .prod-head .badge { display: inline-flex; align-items: center; gap: 4px; background: var(--blue-soft); color: var(--blue); font-size: 9px; font-weight: 700; padding: 3px 7px; border-radius: 5px; letter-spacing: 0.04em; text-transform: uppercase; }
 .prod-head .badge.dept-steel { background: var(--blue-soft); color: var(--blue); }
-.prod-head .badge.dept-wood { background: var(--green-soft); color: var(--green); }
-.prod-head .badge.dept-upholstery { background: var(--amber-soft); color: var(--amber); }
 .prod-head .badge.dept-dispatch { background: var(--purple-soft); color: var(--purple); }
 .prod-head .badge.dept-other { background: var(--surface-2); color: var(--ink-2); }
 .prod-head .counts {
@@ -579,7 +564,7 @@ function ProductCard({
 
   // Show a badge for every department this product TOUCHES — its primary
   // department plus any extras that come from parts routing through other
-  // depts' machines (a coffee table with steel base + wood top gets both).
+  // depts' machines (steel parts plus a dispatch step gets both).
   const touchedDepts = useMemo(() => {
     const set = new Set()
     if (product.department) set.add(product.department)
@@ -657,7 +642,7 @@ function ProductCard({
 // ============================================================
 // Add New Product form
 // ============================================================
-const emptyStep = () => ({ machine_name: '', alt_machine_names: [], seconds_per_part: 0, setup_time: 0, wood_day_offset: null })
+const emptyStep = () => ({ machine_name: '', alt_machine_names: [], seconds_per_part: 0, setup_time: 0 })
 const emptyPart = (department = null) => ({
   name: '', qty_per_unit: 1, part_priority: 1, is_assembly: false, department, steps: [],
 })
@@ -683,7 +668,6 @@ export function productPartsToFormState(productId, partsByProduct, stepsByPart) 
       alt_machine_names: Array.isArray(s.alt_machine_names) ? [...s.alt_machine_names] : [],
       seconds_per_part: s.seconds_per_part ?? 0,
       setup_time: s.setup_time ?? 0,
-      wood_day_offset: s.wood_day_offset ?? null,
     })),
   }))
 }
@@ -800,7 +784,12 @@ function ProductForm({
   // multi-dept products the top-level products.department is set on save from
   // deptTabs[0] purely for legacy column compat — the source of truth for
   // multi-dept routing is each part's own department.
-  const [department, setDepartment] = useState(product?.department || defaultDept)
+  // A product still filed under a hidden department (e.g. an old part-less
+  // stub) opens as Steel, so parts added here never land in a hidden dept.
+  const productDept = product?.department && !isActiveDept(product.department) && product.department !== 'other'
+    ? 'steel'
+    : product?.department
+  const [department, setDepartment] = useState(productDept || defaultDept)
   const [folderId, setFolderId] = useState(product?.folder_id || '')
   const [dispatchOnly, setDispatchOnly] = useState(!!product?.is_dispatch_only)
   // Department tabs the user has opened on this product. In create mode start
@@ -812,7 +801,7 @@ function ProductForm({
       for (const pt of (partsInit || [])) {
         if (pt.department) set.add(pt.department)
       }
-      if (set.size === 0 && product?.department) set.add(product.department)
+      if (set.size === 0 && productDept) set.add(productDept)
       return [...set]
     }
     return defaultDept ? [defaultDept] : []
@@ -831,8 +820,8 @@ function ProductForm({
   const [errorMsg, setErrorMsg] = useState(null)
 
   // Copy-parts-from-another-product picker — used to clone a sibling
-  // product's parts onto this one (e.g. add a steel base routing onto the
-  // wood-only coffee table without retyping every machine step).
+  // product's parts onto this one (e.g. reuse a shared steel base routing
+  // on a new size without retyping every machine step).
   const { products: allProducts, getProductWithParts, machineByName } = useAppData()
   const { confirm: confirmDept, dialog: deptConfirmDialog } = useConfirm()
 
@@ -872,7 +861,7 @@ function ProductForm({
   // Two-step copy picker: pick source product → pick which depts of the
   // source to copy. Lets the user copy just the steel side of a table
   // (where the base routing is shared across sizes) without overwriting
-  // their wood routing.
+  // the other depts' routing.
   const [copySource, setCopySource] = useState(null)
   const [copySelectedDepts, setCopySelectedDepts] = useState(() => new Set())
 
@@ -906,12 +895,11 @@ function ProductForm({
       alt_machine_names: Array.isArray(s.alt_machine_names) ? [...s.alt_machine_names] : [],
       seconds_per_part: s.seconds_per_part ?? 0,
       setup_time: s.setup_time ?? 0,
-      wood_day_offset: s.wood_day_offset ?? null,
     })),
   })
 
   // Source-by-dept buckets, so the user can choose to copy just the steel
-  // side (or just wood) instead of every part on the source product.
+  // side (or just dispatch) instead of every part on the source product.
   const copySourceByDept = useMemo(() => {
     if (!copySource) return []
     const groups = new Map()
@@ -998,7 +986,7 @@ function ProductForm({
   }
 
   // Sync-parts-from-another-product: per-department REPLACE. Use case is the
-  // coffee table variants — same steel base, different wood top times. User
+  // product variants — same steel base, different times elsewhere. User
   // picks a source product, picks which dept(s) to sync, those depts get
   // wiped on this product and replaced with the source's parts in those
   // depts. Other depts are left untouched.
@@ -1349,8 +1337,7 @@ function ProductForm({
 
   // Machines grouped by department for the step dropdown. The active tab's
   // department appears first so the most-likely picks are at the top, but
-  // other depts stay listed (cross-dept routing is still allowed — a wooden
-  // chair frame might need spray paint from the steel dept's paint booth).
+  // other depts stay listed (cross-dept routing is still allowed).
   // Active-machine filter still applies.
   const machinesByDept = useMemo(() => {
     const groups = new Map()
@@ -1361,7 +1348,7 @@ function ProductForm({
       groups.get(d).push(m.name)
     }
     for (const list of groups.values()) list.sort()
-    const order = [activeDept, 'steel', 'wood', 'upholstery', 'dispatch', 'other']
+    const order = [activeDept, 'steel', 'dispatch', 'other']
       .filter((d, i, arr) => d && arr.indexOf(d) === i)
     return order
       .filter((d) => groups.has(d))
@@ -1486,7 +1473,7 @@ function ProductForm({
                     type="button"
                     className="ibtn"
                     onClick={() => { setCopyPickerOpen((o) => !o); setSyncPickerOpen(false); cancelCopy(); setCopyNote(null) }}
-                    title="Append all parts + steps from another product onto this one. Useful for merging a steel-side and a wood-side product into one."
+                    title="Append all parts + steps from another product onto this one. Useful for merging two products into one."
                   >
                     <FolderOpen size={12} className="ic" />
                     {copyPickerOpen ? 'Close picker' : 'Copy parts from…'}
@@ -1941,25 +1928,6 @@ function ProductForm({
                                   <Stepper compact jump value={s.seconds_per_part} onChange={(v) => updateStep(pi, si, { seconds_per_part: v })} />
                                   <span className="unit">s</span>
                                 </div>
-                                {machineByName?.get(s.machine_name)?.department === 'wood' ? (
-                                  <div
-                                    className={`day-pick ${s.wood_day_offset != null ? 'pinned' : ''}`}
-                                    title="Wood conveyor day for this step. Auto = the normal beat (one stage per day, compressed). Pin a number to run this step on that day-offset — give two steps the same number to run them the same day, or a lower number than the beat to jump a stage."
-                                  >
-                                    <span className="day-label">Day</span>
-                                    <select
-                                      value={s.wood_day_offset ?? ''}
-                                      onChange={(e) => updateStep(pi, si, { wood_day_offset: e.target.value === '' ? null : Number(e.target.value) })}
-                                    >
-                                      <option value="">Auto</option>
-                                      {[0, 1, 2, 3, 4, 5, 6, 7].map((d) => (
-                                        <option key={d} value={d}>{d}</option>
-                                      ))}
-                                    </select>
-                                  </div>
-                                ) : (
-                                  <span className="day-spacer" />
-                                )}
                                 <button type="button" className="row-x" onClick={() => removeStep(pi, si)} title="Remove step">
                                   <X size={14} />
                                 </button>
@@ -2245,7 +2213,7 @@ export default function ProductsScreen() {
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return products
-      // A two-track product (coffee table with steel base + wood top) lives
+      // A two-track product (steel parts + dispatch step) lives
       // on BOTH dept tabs. Match if either the product's own primary dept
       // equals the tab OR its parts touch that dept via their machines.
       .filter((p) => {
@@ -2324,7 +2292,7 @@ export default function ProductsScreen() {
     applyProductSave(result.product.id, result)
   }
 
-  const formDefaultDept = dept === 'all' || dept === 'other' ? 'wood' : dept
+  const formDefaultDept = dept === 'all' || dept === 'other' ? 'steel' : dept
 
   return (
     <>

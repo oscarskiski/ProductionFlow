@@ -1,5 +1,6 @@
 import { supabase } from './supabase'
 import { isoWeekDayToDate } from './scheduling'
+import { ACTIVE_DEPARTMENTS } from './departments'
 
 // Loader for the Production Calendar (Week Plan screen). Returns orders
 // grouped by their production date — derived from prod_week + prod_day —
@@ -8,8 +9,6 @@ import { isoWeekDayToDate } from './scheduling'
 // UI dept tab id → orders.department value
 const DEPT_TAB_TO_DB = {
   steel: 'steel',
-  wood: 'wood',
-  uphol: 'upholstery',
   disp: 'dispatch',
   other: 'other',
 }
@@ -21,13 +20,20 @@ const fmtKey = (d) => {
   return `${y}-${m}-${day}`
 }
 
+// Steel factory only: older imports stored "Frn & St"-style orders under an
+// inactive department. Those orders are steel work now, so anything that is
+// not an active department (or 'other') is treated as steel.
+const effectiveDept = (d) => (ACTIVE_DEPARTMENTS.includes(d) || d === 'other' ? d : 'steel')
+
 // Load every order for the given department (or all) and bucket them by
 // production date. Year is needed to convert prod_week → calendar date.
+// `visibleOrderIds` (optional Set of order ids, from the app cache) drops
+// orders the cache hides — e.g. ones whose product only has hidden-dept parts.
 // Returns Map<dateKey, Array<order>>.
-export async function loadWeekPlan(dept, year) {
-  let q = supabase
+export async function loadWeekPlan(dept, year, visibleOrderIds = null) {
+  const q = supabase
     .from('orders')
-    .select('kwitasie_nr, qty, product_code, customer_code, department, due_date, prod_week, prod_day, send_week, send_day, description, ord_nr, "group", wood_type, notes, ready_for_dispatch_at, status')
+    .select('id, kwitasie_nr, qty, product_code, customer_code, department, due_date, prod_week, prod_day, send_week, send_day, description, ord_nr, "group", wood_type, notes, ready_for_dispatch_at, status')
     // Skip anything still awaiting reconciliation — those orders point at
     // stub products with no routing and can't be placed on the calendar.
     .eq('needs_review', false)
@@ -36,12 +42,14 @@ export async function loadWeekPlan(dept, year) {
     // belong in Dispatch / Dashboard, not here.
     .is('ready_for_dispatch_at', null)
     .neq('status', 'completed')
-  const dbDept = DEPT_TAB_TO_DB[dept]
-  if (dbDept) q = q.eq('department', dbDept)
   const { data, error } = await q
   if (error) throw new Error(`Load week plan: ${error.message}`)
 
-  const orders = data || []
+  const dbDept = DEPT_TAB_TO_DB[dept]
+  const orders = (data || [])
+    .filter((o) => !visibleOrderIds || visibleOrderIds.has(o.id))
+    .map((o) => ({ ...o, department: effectiveDept(o.department) }))
+    .filter((o) => !dbDept || o.department === dbDept)
   const withSchedule = orders.filter((o) => o.prod_week != null && o.prod_day != null)
   console.log(
     `[loadWeekPlan] dept=${dept} year=${year} fetched=${orders.length} scheduled=${withSchedule.length}\n` +
@@ -69,7 +77,7 @@ export async function loadWeekPlan(dept, year) {
       ...o,
       product_name: nameByCode.get(o.product_code) || o.description || o.product_code,
       // UI shorthand for the dept tab — used by chip colour class.
-      dept_ui: o.department === 'upholstery' ? 'uphol' : o.department === 'dispatch' ? 'disp' : o.department,
+      dept_ui: o.department === 'dispatch' ? 'disp' : o.department,
     }
     if (!byDate.has(key)) byDate.set(key, [])
     byDate.get(key).push(enriched)

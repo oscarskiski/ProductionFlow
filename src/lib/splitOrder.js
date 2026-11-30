@@ -1,6 +1,7 @@
 import { supabase } from './supabase'
 import { isoWeek } from './scheduling'
 import { buildScheduleRows, writeScheduleRows } from './scheduleEngine'
+import { ACTIVE_DEPARTMENTS } from './departments'
 
 // ============================================================
 // Split a big-qty order into batches (child orders).
@@ -27,7 +28,7 @@ function slotFromDate(dateStr) {
 // scaled by the batch's fraction of the total qty, dates pinned to the batch.
 function trackRowsFor(orderId, originalTracks, ratio, slot) {
   return (originalTracks || [])
-    .filter((t) => t.department && t.department !== 'other')
+    .filter((t) => ACTIVE_DEPARTMENTS.includes(t.department))
     .map((t) => ({
       order_id: orderId,
       department: t.department,

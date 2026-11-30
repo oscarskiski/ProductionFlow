@@ -11,8 +11,6 @@ const DAY_NAMES = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','
 
 function deptLabel(d) {
   if (d === 'steel') return 'Steel'
-  if (d === 'wood') return 'Wood'
-  if (d === 'uphol') return 'Upholstery'
   if (d === 'disp') return 'Dispatch'
   if (d === 'other') return 'Other'
   return 'Unclassified'
@@ -97,8 +95,6 @@ const styles = `
 .dm-row:hover { background: var(--surface-2, #fafafa); border-color: var(--hairline-2, rgba(0,0,0,0.12)); }
 .dm-row .bar { align-self: stretch; border-radius: 2px; background: var(--accent, var(--amber, #e89a3c)); }
 .dm-row.steel { --accent: var(--blue, #4677c8); }
-.dm-row.wood { --accent: var(--green, #4caf6a); }
-.dm-row.uphol { --accent: var(--purple, #8b5fbf); }
 .dm-row.disp { --accent: var(--amber, #e89a3c); }
 .dm-row.other { --accent: var(--ink-3, #8a8e99); }
 .dm-row .info { min-width: 0; display: flex; flex-direction: column; gap: 1px; }

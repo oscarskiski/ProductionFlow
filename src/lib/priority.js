@@ -12,8 +12,6 @@ import {
 // Dept tab id (UI) → orders.department value (DB)
 const DEPT_TAB_TO_DB = {
   steel: 'steel',
-  wood: 'wood',
-  uphol: 'upholstery',
   disp: 'dispatch',
   other: 'other',
 }
@@ -97,7 +95,7 @@ export async function resetWeekRanks(orderIds) {
 // sorted by CR ascending (most urgent first), tiebreaker bottleneck minutes
 // descending. Also returns a summary of weeks present for tab rendering.
 //
-// `dept` is the PriorityScreen tab id ('all' | 'steel' | 'wood' | 'uphol' | 'disp').
+// `dept` is the PriorityScreen tab id ('all' | 'steel' | 'disp' | 'other').
 export async function loadPriority(dept, today = new Date()) {
   // 1. Orders ----------------------------------------------------------------
   let q = supabase

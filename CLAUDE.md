@@ -1,4 +1,5 @@
 elmo's Production App — CLAUDE.md
+STEEL FACTORY ONLY (since 2026-11-30): the app serves Steel + Dispatching only. Wood and Upholstery rows stay in the database untouched but are hidden at load time by src/lib/departments.js (ACTIVE_DEPARTMENTS, filterToActive); writes must never delete them. The wood conveyor screen and wood-only code were removed. Any new direct DB read of parts/machines/steps/tracks should filter to active departments the same way.
 Project Overview
 Production management app for elmo's Furniture factory in Kruisfontein, Eastern Cape, South Africa. Family business, brand name CORE. Built with React 18 + Vite + Tailwind CSS + Supabase. Started as a single HTML file (steelflow-elmo-v2-stable.html) and is being ported to a full React app.
 Project Location
@@ -29,9 +30,8 @@ Default Boss PIN: 9999
 Factory Departments
 
 Steel (metal fabrication)
-Wood (woodworking and CNC)
-Upholstery
 Dispatching
+(Wood and Upholstery still exist in department_enum and old data, but are hidden — see the note at the top.)
 
 Supabase Database Tables
 
@@ -62,11 +62,10 @@ OrderW22.csv columns:
 Kwitasie # (unique order ID), Qty, Item (product code), Beskrywing (description), Hout (wood type), Ord # (order number), Group (determines department), Week (prod start week), Dag (prod start day 1-5), Send (dispatch week), DDay (dispatch day), Tak (customer code), Note, RDate (requested date), Due (committed date — most important)
 Department detection from Group column:
 
-Contains furn/chair/moulder/cnc → wood
-Contains st → steel
-Contains uphol → upholstery
+Exactly "Other" → other
+Contains st (whole word) / steel → steel (e.g. "Frn & St", "Chr & St", "CNC & St", "Steel")
 Contains disp → dispatch
-Default → wood
+Default → steel (nothing resolves to wood or upholstery anymore)
 
 PartsMapW22.csv columns:
 Code (product code), Part Beskrywing (part name), QTY (qty per unit), cLENGTE, cWYDTE, cDIKTE (dimensions, not used yet), NOTA, Materiaal Kode (not used yet), Seq (step sequence), Machine (machine name), sek (seconds per part), SUT (setup time minutes)
@@ -98,7 +97,7 @@ New Year's Day, Human Rights Day, Good Friday, Family Day, Freedom Day, Workers 
 Machine Lists
 Steel Machines (23):
 Chamfer, Cut-Off CSM, Cut-Off SLS, Drill Press Manual, Drill Semi Auto 2 bit, Grinders Manual, Ironworker, Robot Welder 1400, Robot Welder 1600, Sander Horizontal, Sander Orbital Steel, Sander Osilating, Spray Paint, Swage Semi Auto, Tube Bender E-Turn 32, Tube Bender E-Turn 40, Tube End Closing, Tube Laser M-Rise, Welder Arrie, Welder Dino, Welder Francis, Welder Jeff, Welder Kelvin
-Wood Machines (49):
+Wood Machines (49) — hidden, no longer seeded:
 Band Saw Centauro, Band Saw Duplex, Chair Assembly 1, Chair Assembly 2, Clamp A frame, Clamp Book, Clamp Taylor 12, Clamp Taylor 6, Clamp Vertical, CNC Biese Klever 1, CNC Biese Klever 2, CNC Double Jet, CNC Sharp, CNC Sintisi, CNC Venture 2, Furn Assembly 1, Furn Assembly 2, Lathe Intorex, Linear Shaper FC4, Linear Shaper FC6, Moulder Unimat 500, Planer Surface, Putklamp, Sander Edge Sander, Sander Lathe, Sander Orbital 150 Manual, Sander Orbital 150 Semi Auto, Sander Orbital 200 Semi Auto, Sander Prep, Sander Sanding Line, Sander Top & Bot 2C2L, Sander Vertical, Sander Waterfall, Sander Widebelts SCM, Sander Widebelts Viet, Sanding Manual, Saw Cut-off T350, Saw Double Cut-Off Friulmac, Saw Panel Saw, Saw Straight Line 1, Saw Straight Line 2, Saw Straight Line 3, Saw Up Cut, Saw Up Cut Tigerstop, Saw Wintersteiger, Seat Shaper, Tenoner TSD, Top & Bottom (L), Top & Bottom (S)
 Machine Name Mapping (Old App → New App)
 Cutt off → Cut-Off CSM, Tube Laser → Tube Laser M-Rise, Swage → Swage Semi Auto, E40 → Tube Bender E-Turn 40, E32 → Tube Bender E-Turn 32, End Closing → Tube End Closing, Weld (Robot) → Robot Welder 1400, Weld (Arrie) → Welder Arrie, Weld (Dino) → Welder Dino, Weld (Francis) → Welder Francis, Weld (Jeff) → Welder Jeff, Weld (Kelvin) → Welder Kelvin, Grind → Grinders Manual, Boor → Drill Press Manual, Paint → Spray Paint, Top & Bott planer → Top & Bottom (L), Size → Saw Double Cut-Off Friulmac, Size (Paneel) → Saw Panel Saw, Skuur (SCM) → Sander Widebelts SCM, Skuur (Top & Bott) → Sander Top & Bot 2C2L, Skuur (Bus) → Sander Sanding Line, FC 4 → Linear Shaper FC4, FC 6 → Linear Shaper FC6, Double Jet → CNC Double Jet, TSD → Tenoner TSD, Sintesi → CNC Sintisi, Biesse → CNC Biese Klever 1, Venture 2 → CNC Venture 2, Draaibank → Lathe Intorex, Broodmasjien → Saw Wintersteiger, Sharp → CNC Sharp

@@ -90,11 +90,10 @@ export default function OrderDetailView({ order }) {
   if (!order) return null
   const reason = detail.cr == null ? crReason(detail) : null
 
-  // Wood type only matters for wood-side products. Mirror detectDepartment's
-  // wood-keyword list so a Furn/Chair/CNC/Moulder order shows the timber while
-  // pure-steel orders hide the field.
+  // The Access "Hout" (wood type) column only matters for Furn/Chair/CNC/
+  // Moulder Groups, so plain steel orders hide the field.
   const groupStr = String(detail.group || '').toLowerCase()
-  const showWood = /furn|chair|moulder|cnc/.test(groupStr) || detail.department === 'wood'
+  const showWood = /furn|chair|moulder|cnc/.test(groupStr)
 
   return (
     <>

@@ -19,9 +19,9 @@ import {
   Activity,
 } from 'lucide-react'
 import { importOrders, importPartsMap } from '../lib/importCSV'
-import { importWoodPartsMap, deleteProductsWithoutParts, verifyWoodPartsMap } from '../lib/importWoodPartsMap'
+import { deleteProductsWithoutParts } from '../lib/saveProduct'
 import { importSteelPartsMap } from '../lib/importSteelPartsMap'
-import { Trash2, CheckCircle2 } from 'lucide-react'
+import { Trash2 } from 'lucide-react'
 import { seedMachines } from '../lib/seedMachines'
 import { recalculateAll } from '../lib/scheduling'
 import { canEdit } from '../lib/auth'
@@ -346,12 +346,6 @@ export default function ImportScreen() {
   const [partsResult, setPartsResult] = useState(null)
   const [partsError, setPartsError] = useState(null)
 
-  const [woodFile, setWoodFile] = useState(null)
-  const [woodBusy, setWoodBusy] = useState(false)
-  const [woodProgress, setWoodProgress] = useState(null)
-  const [woodResult, setWoodResult] = useState(null)
-  const [woodError, setWoodError] = useState(null)
-
   const [steelFile, setSteelFile] = useState(null)
   const [steelBusy, setSteelBusy] = useState(false)
   const [steelProgress, setSteelProgress] = useState(null)
@@ -361,48 +355,6 @@ export default function ImportScreen() {
   const [seedBusy, setSeedBusy] = useState(false)
   const [recalcBusy, setRecalcBusy] = useState(false)
   const [cleanupBusy, setCleanupBusy] = useState(false)
-  const [verifyBusy, setVerifyBusy] = useState(false)
-  const verifyInputRef = useRef(null)
-
-  const handleVerifyPick = async (e) => {
-    const file = e.target.files?.[0]
-    e.target.value = ''
-    if (!file) return
-    setVerifyBusy(true)
-    try {
-      const { summary, issues } = await verifyWoodPartsMap(file, appData)
-      // Drop the full diff into the console for forensic inspection — the
-      // alert just gives the headline numbers + the first 10 issues.
-      console.log('[verifyWoodPartsMap] summary', summary)
-      console.log('[verifyWoodPartsMap] issues', issues)
-      const lines = [
-        `Products: ${summary.productsFound} / ${summary.productsExpected}`,
-        `Parts:    ${summary.partsFound} / ${summary.partsExpected}`,
-        `Steps:    ${summary.stepsFound} / ${summary.stepsExpected}`,
-        ``,
-        summary.mismatches === 0
-          ? '✅ Everything matches the CSV.'
-          : `⚠️ ${summary.mismatches} mismatch${summary.mismatches === 1 ? '' : 'es'} found.`,
-      ]
-      if (issues.length > 0) {
-        lines.push('', 'First issues (full list in console):')
-        for (const it of issues.slice(0, 10)) {
-          if (it.kind === 'missing-product') lines.push(`• missing product: ${it.product}`)
-          else if (it.kind === 'missing-part') lines.push(`• missing part: ${it.product} → ${it.part}`)
-          else if (it.kind === 'missing-step') lines.push(`• missing step ${it.sequence} (${it.machine}) on ${it.product} → ${it.part}`)
-          else if (it.kind === 'qty-mismatch') lines.push(`• qty: ${it.product} → ${it.part} expected ${it.expected} got ${it.actual}`)
-          else if (it.kind === 'machine-mismatch') lines.push(`• machine: ${it.product} → ${it.part} step ${it.sequence} expected "${it.expected}" got "${it.actual}"`)
-          else if (it.kind === 'seconds-mismatch') lines.push(`• seconds: ${it.product} → ${it.part} step ${it.sequence} expected ${it.expected}s got ${it.actual}s`)
-        }
-        if (issues.length > 10) lines.push(`…and ${issues.length - 10} more (see console).`)
-      }
-      alert(lines.join('\n'))
-    } catch (err) {
-      alert(`Verify failed: ${err?.message || err}`)
-    } finally {
-      setVerifyBusy(false)
-    }
-  }
 
   const runCleanupOrphans = async () => {
     if (!window.confirm(
@@ -458,8 +410,7 @@ export default function ImportScreen() {
       const r = await seedMachines()
       alert(
         'Machines seeded.\n' +
-        `Steel: ${r.steel.added} added, ${r.steel.skipped} skipped\n` +
-        `Wood: ${r.wood.added} added, ${r.wood.skipped} skipped`,
+        `Steel: ${r.steel.added} added, ${r.steel.skipped} skipped`,
       )
     } catch (e) {
       alert(`Seed failed: ${e?.message || e}`)
@@ -494,30 +445,6 @@ export default function ImportScreen() {
       setPartsError(e.message || String(e))
     } finally {
       setPartsBusy(false)
-    }
-  }
-
-  const runWood = async () => {
-    setWoodBusy(true); setWoodError(null); setWoodResult(null)
-    setWoodProgress({ stage: 'reading', current: 0, total: 0 })
-    try {
-      const r = await importWoodPartsMap(woodFile, p => setWoodProgress(p))
-      // Reshape to the "parts" panel layout so the existing ResultPanel renders
-      // it without a special branch.
-      setWoodResult({
-        parsed: r.parsed,
-        stepsAdded: r.stepsUpserted,
-        stepsUpdated: 0,
-        skipped: r.skipped,
-        errors: r.errors,
-        productsCreated: r.productsUpserted,
-        partsCreated: r.partsUpserted,
-      })
-      reloadAppData()
-    } catch (e) {
-      setWoodError(e.message || String(e))
-    } finally {
-      setWoodBusy(false)
     }
   }
 
@@ -576,12 +503,6 @@ export default function ImportScreen() {
                   : (<><Trash2 size={15} strokeWidth={2} className="ic" /> Delete Empty Products (keep Bowtie)</>)}
               </button>
             )}
-            <button className="ibtn" onClick={() => verifyInputRef.current?.click()} disabled={verifyBusy}>
-              {verifyBusy
-                ? (<><Loader2 size={15} strokeWidth={2} className="ic" style={{ animation: 'spin 800ms linear infinite' }} /> Verifying…</>)
-                : (<><CheckCircle2 size={15} strokeWidth={2} className="ic" /> Verify Wood Map</>)}
-            </button>
-            <input ref={verifyInputRef} type="file" accept=".csv,text/csv,text/plain" onChange={handleVerifyPick} style={{ display: 'none' }} />
             <TopbarActions iconSize={15} />
           </div>
         </div>
@@ -620,20 +541,6 @@ export default function ImportScreen() {
             progress={partsProgress}
             result={partsResult}
             error={partsError}
-            canModify={canModify}
-          />
-          <ImportCard
-            title="Wood Parts Map"
-            description="Wood_Parts_Map_Final.csv — semicolon-separated, up to 13 steps per part. Tags every product as department=wood."
-            icon={<Wrench size={20} strokeWidth={1.8} />}
-            accent="parts"
-            busy={woodBusy}
-            file={woodFile}
-            setFile={setWoodFile}
-            onRun={runWood}
-            progress={woodProgress}
-            result={woodResult}
-            error={woodError}
             canModify={canModify}
           />
           <ImportCard

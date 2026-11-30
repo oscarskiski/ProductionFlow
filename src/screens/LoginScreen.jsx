@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Hammer, Axe, Scissors, Truck, Delete, Shield, Clock } from 'lucide-react'
+import { Hammer, Truck, Delete, Shield, Clock } from 'lucide-react'
 import { signIn } from '../lib/auth'
 import { useAppData } from '../store/AppDataContext'
 
@@ -13,8 +13,6 @@ const Icon = ({ name, size = 22, stroke = 2 }) => {
   };
   switch (name) {
     case 'hammer': return <Hammer {...props} />;
-    case 'saw': return <Axe {...props} />;
-    case 'thread': return <Scissors {...props} />;
     case 'truck': return <Truck {...props} />;
     case 'arrow': return (
       <svg {...props}><path d="M5 12h14M13 5l7 7-7 7"/></svg>
@@ -200,7 +198,7 @@ function PinPad({ value, onChange, onSubmit, error }) {
 export default function LoginScreen() {
   const navigate = useNavigate();
   const { user, signedIn } = useAppData();
-  const [dept, setDept] = useState('upholstery');
+  const [dept, setDept] = useState('steel');
   const [role, setRole] = useState('worker');
   const [pin, setPin] = useState('');
   const [error, setError] = useState(false);
@@ -253,8 +251,6 @@ export default function LoginScreen() {
 
   const depts = [
     { id: 'steel',       label: 'Steel',       icon: 'hammer' },
-    { id: 'wood',        label: 'Wood',        icon: 'saw' },
-    { id: 'upholstery',  label: 'Upholstery',  icon: 'thread' },
     { id: 'dispatching', label: 'Dispatching', icon: 'truck' },
   ];
 

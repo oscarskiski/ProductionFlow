@@ -8,8 +8,6 @@ import { Gauge, AlertTriangle, ChevronRight } from 'lucide-react'
 const DEPTS = [
   { id: 'all', label: 'All' },
   { id: 'steel', label: 'Steel' },
-  { id: 'wood', label: 'Wood' },
-  { id: 'upholstery', label: 'Upholstery' },
   { id: 'dispatch', label: 'Dispatch' },
 ]
 

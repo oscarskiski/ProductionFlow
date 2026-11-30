@@ -7,8 +7,6 @@ import { isoWeekDayToDate } from '../lib/scheduling'
 import { markShipped } from '../lib/orders'
 import {
   Hammer,
-  Scissors,
-  Activity,
   Truck,
   Grid,
   List,
@@ -36,8 +34,6 @@ import {
 
 const iconMap = {
   hammer: Hammer,
-  saw: Scissors,
-  thread: Activity,
   truck: Truck,
   grid: Grid,
   list: List,
@@ -172,8 +168,6 @@ html, body {
 .dm-row-head:hover { background: var(--surface-2); }
 .dm-row-head .bar { align-self: stretch; border-radius: 2px; background: var(--accent, var(--ink-3)); }
 .dm-row.steel .dm-row-head .bar { background: var(--blue); }
-.dm-row.wood .dm-row-head .bar { background: var(--green); }
-.dm-row.uphol .dm-row-head .bar { background: var(--purple); }
 .dm-row.disp .dm-row-head .bar { background: var(--amber); }
 .dm-row.urgent .dm-row-head .bar { background: var(--red); }
 .dm-row-head .info { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -227,7 +221,6 @@ html, body {
 
 // Map an order's department string to the calendar chip's dept key.
 function deptKey(d) {
-  if (d === 'upholstery') return 'uphol'
   if (d === 'dispatch') return 'disp'
   return d || 'other'
 }
@@ -318,7 +311,7 @@ function buildMonthCells(year, month) {
 const fmtKey = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
 
 function deptName(d) {
-  return d === 'steel' ? 'Steel' : d === 'wood' ? 'Wood' : d === 'uphol' ? 'Upholstery' : 'Dispatch'
+  return d === 'steel' ? 'Steel' : 'Dispatch'
 }
 
 function CalendarGrid({ year, month, dateMode, selectedKey, onSelect, todayKey, ordersByDate }) {
@@ -396,15 +389,11 @@ function finalStepPerDept(order, schedule, machineStepsById, machinesById) {
 
 function deptColor(d) {
   if (d === 'steel') return 'var(--blue)'
-  if (d === 'wood') return 'var(--green)'
-  if (d === 'upholstery') return 'var(--purple)'
   if (d === 'dispatch') return 'var(--amber)'
   return 'var(--ink-3)'
 }
 function deptLabel(d) {
   if (d === 'steel') return 'Steel'
-  if (d === 'wood') return 'Wood'
-  if (d === 'upholstery') return 'Upholstery'
   if (d === 'dispatch') return 'Dispatch'
   return 'Other'
 }

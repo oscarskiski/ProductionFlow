@@ -47,7 +47,7 @@ function jaccard(setA, setB) {
 }
 
 // Rank candidate products against a single order's raw code + description.
-// Same-dept candidates get a small bias so the user isn't picking Wood when
+// Same-dept candidates get a small bias so the user isn't picking Dispatch when
 // the order is clearly Steel. Returns the top `limit` results, each shaped
 // as { product, score, matches } where matches are the overlapping tokens.
 export function suggestProducts({ rawCode, description, department }, products, limit = 3) {

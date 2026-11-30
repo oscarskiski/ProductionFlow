@@ -3,10 +3,9 @@ import Sidebar from '../components/Sidebar'
 import TopbarActions from '../components/TopbarActions'
 import DayModal from '../components/DayModal'
 import { loadWeekPlan } from '../lib/weekPlan'
+import { useAppData } from '../store/AppDataContext'
 import {
   Hammer,
-  Scissors,
-  Activity,
   Truck,
   Grid,
   List,
@@ -32,8 +31,6 @@ import {
 
 const iconMap = {
   hammer: Hammer,
-  saw: Scissors,
-  thread: Activity,
   truck: Truck,
   grid: Grid,
   list: List,
@@ -178,8 +175,6 @@ html, body {
 .dp-row .qty { font-size: 14px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
 .dp-row .qty .lbl { font-size: 9px; font-weight: 600; color: var(--ink-3); display: block; letter-spacing: 0.06em; text-transform: uppercase; line-height: 1; margin-top: 1px; }
 .dp-row.steel { --accent: var(--blue); }
-.dp-row.wood { --accent: var(--green); }
-.dp-row.uphol { --accent: var(--purple); }
 .dp-row.disp { --accent: var(--amber); }
 .dp-row.urgent { --accent: var(--red); }
 .dp-empty { text-align: center; padding: 22px 12px; color: var(--ink-3); font-size: 12px; background: repeating-linear-gradient(45deg, transparent, transparent 8px, rgba(0,0,0,0.015) 8px, rgba(0,0,0,0.015) 16px); border-radius: 10px; }
@@ -229,7 +224,7 @@ function buildMonthCells(year, month) {
 const fmtKey = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`
 
 function deptName(d) {
-  return d === 'steel' ? 'Steel' : d === 'wood' ? 'Wood' : d === 'uphol' ? 'Upholstery' : 'Dispatch'
+  return d === 'steel' ? 'Steel' : 'Dispatch'
 }
 
 function CalendarGrid({ year, month, ordersByDate, selectedKey, onSelect, todayKey }) {
@@ -288,17 +283,21 @@ export default function WeekPlanScreen() {
   const [ordersByDate, setOrdersByDate] = useState(new Map())
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
+  // The cache already hides orders of inactive departments; the calendar
+  // loads straight from the DB, so it keeps only the orders the cache shows.
+  const { orders: cachedOrders } = useAppData()
+  const visibleOrderIds = useMemo(() => new Set((cachedOrders || []).map((o) => o.id)), [cachedOrders])
 
   useEffect(() => {
     let cancelled = false
     setLoading(true)
     setErr('')
-    loadWeekPlan(dept, year)
+    loadWeekPlan(dept, year, visibleOrderIds)
       .then((map) => { if (!cancelled) setOrdersByDate(map) })
       .catch((e) => { if (!cancelled) setErr(e.message) })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [dept, year])
+  }, [dept, year, visibleOrderIds])
 
   const visibleWeeks = useMemo(() => {
     const firstOfMonth = new Date(year, month, 1)
@@ -343,8 +342,6 @@ export default function WeekPlanScreen() {
             <div className="dept-tabs">
               <button className="dept-tab" aria-pressed={dept === 'all'} onClick={() => setDept('all')}><I n="grid" s={12} /> All Depts</button>
               <button className="dept-tab" aria-pressed={dept === 'steel'} onClick={() => setDept('steel')}><I n="hammer" s={12} /> Steel</button>
-              <button className="dept-tab" aria-pressed={dept === 'wood'} onClick={() => setDept('wood')}><I n="saw" s={12} /> Wood</button>
-              <button className="dept-tab" aria-pressed={dept === 'uphol'} onClick={() => setDept('uphol')}><I n="thread" s={12} /> Upholstery</button>
               <button className="dept-tab" aria-pressed={dept === 'disp'} onClick={() => setDept('disp')}><I n="truck" s={12} /> Dispatching</button>
               <button className="dept-tab" aria-pressed={dept === 'other'} onClick={() => setDept('other')}><I n="box" s={12} /> Other</button>
             </div>
@@ -365,8 +362,6 @@ export default function WeekPlanScreen() {
             <h2>{monthNames[month]} {year} <small>· Wk {visibleWeeks.first} → Wk {visibleWeeks.last}</small></h2>
             <div className="legend">
               <div className="item"><span className="swatch" style={{ background: 'var(--blue)' }} /> Steel</div>
-              <div className="item"><span className="swatch" style={{ background: 'var(--green)' }} /> Wood</div>
-              <div className="item"><span className="swatch" style={{ background: 'var(--purple)' }} /> Upholstery</div>
               <div className="item"><span className="swatch" style={{ background: 'var(--amber)' }} /> Dispatch</div>
             </div>
           </div>

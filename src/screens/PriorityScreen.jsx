@@ -19,14 +19,11 @@ import { useAppData } from '../store/AppDataContext'
 
 const DEPT_TAB_TO_DB = {
   steel: 'steel',
-  wood: 'wood',
-  uphol: 'upholstery',
   disp: 'dispatch',
   other: 'other',
 }
 import {
   Hammer,
-  Scissors,
   Activity,
   Truck,
   Layers,
@@ -66,8 +63,6 @@ import {
 
 const iconMap = {
   hammer: Hammer,
-  saw: Scissors,
-  thread: Activity,
   truck: Truck,
   layers: Layers,
   grid: Grid,
@@ -564,15 +559,14 @@ export default function PriorityScreen() {
     // the Reconcile screen until the user picks a real product for them, then
     // their routing/CR/department all snap into place.
     const reconciledOrders = enrichedOrders.filter((o) => !o.needs_review)
-    // Show an order on a dept tab if its routing touches that dept — so a
-    // coffee table with a steel base AND a wood top appears on BOTH Wood and
-    // Steel Priority tabs.
+    // Show an order on a dept tab if it touches that dept — so an order with
+    // both steel and dispatch work appears on BOTH Steel and Dispatching tabs.
     const ordersInDept = dbDept
       ? reconciledOrders.filter((o) => (o.touched_departments || []).includes(dbDept))
       : reconciledOrders
     // On a specific dept tab, prefer the matching track's prod_week so a
-    // two-track product (steel side starts Wk23, wood side starts Wk22) shows
-    // up in its OWN week column per tab. Falls back to the combined order
+    // two-track order (steel starts Wk22, dispatch Wk23) shows up in its OWN
+    // week column per tab. Falls back to the combined order
     // value if there's no track for this dept (single-dept products).
     const effProdWeek = (o) => {
       if (!dbDept) return o.prod_week
@@ -731,8 +725,6 @@ export default function PriorityScreen() {
             <div className="dept-tabs">
               <button className="dept-tab" aria-pressed={dept==='all'} onClick={() => setDept('all')}><I n="grid" s={14}/> All Depts</button>
               <button className="dept-tab" aria-pressed={dept==='steel'} onClick={() => setDept('steel')}><I n="hammer" s={14}/> Steel</button>
-              <button className="dept-tab" aria-pressed={dept==='wood'} onClick={() => setDept('wood')}><I n="saw" s={14}/> Wood</button>
-              <button className="dept-tab" aria-pressed={dept==='uphol'} onClick={() => setDept('uphol')}><I n="thread" s={14}/> Upholstery</button>
               <button className="dept-tab" aria-pressed={dept==='disp'} onClick={() => setDept('disp')}><I n="truck" s={14}/> Dispatching</button>
               <button className="dept-tab" aria-pressed={dept==='other'} onClick={() => setDept('other')}><I n="box" s={14}/> Other</button>
             </div>
@@ -858,7 +850,7 @@ export default function PriorityScreen() {
           onClose={closeForm}
           onSaved={(row) => { if (row) applyOrderInsert(row) }}
           onDeleted={(id) => applyOrdersDelete([id])}
-          defaultDepartment={dept === 'uphol' ? 'upholstery' : dept === 'disp' ? 'dispatch' : (dept === 'all' ? 'steel' : dept)}
+          defaultDepartment={dept === 'disp' ? 'dispatch' : (dept === 'all' ? 'steel' : dept)}
           editOrder={editingOrder}
         />
       )}

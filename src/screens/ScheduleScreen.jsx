@@ -15,7 +15,7 @@ import { setOrderRanks } from '../lib/priority'
 import { cleanupDoneStepPhantoms } from '../lib/tracking'
 import { supabase } from '../lib/supabase'
 import {
-  Hammer, Scissors, Activity, Truck, Grid, ChevronLeft, ChevronRight,
+  Hammer, Truck, Grid, ChevronLeft, ChevronRight,
   Zap, AlertTriangle, Play, Pause, Square, ChevronUp, ChevronDown, Coffee,
   ChevronsDown, ChevronsUp, Clock, Filter, Check, Printer,
 } from 'lucide-react'
@@ -29,8 +29,6 @@ import {
 const DEPT_TABS = [
   { id: 'all',  label: 'All',         Icon: Grid },
   { id: 'steel', label: 'Steel',      Icon: Hammer },
-  { id: 'wood', label: 'Wood',        Icon: Scissors },
-  { id: 'upholstery', label: 'Upholstery', Icon: Activity },
   { id: 'dispatch',   label: 'Dispatch',   Icon: Truck },
 ]
 
@@ -42,8 +40,6 @@ const EMPTY_PENDING = new Map()
 // the app's iOS-inspired palette.
 const DEPT_TINT = {
   steel:      { ink: '#274d8e', soft: 'rgba(70,119,200,0.10)',  stripe: '#4677c8' },
-  wood:       { ink: '#9a611e', soft: 'rgba(232,154,60,0.10)',  stripe: '#e89a3c' },
-  upholstery: { ink: '#1e5d6c', soft: 'rgba(58,154,175,0.10)',  stripe: '#3a9aaf' },
   dispatch:   { ink: '#5b3c84', soft: 'rgba(139,95,191,0.10)',  stripe: '#8b5fbf' },
 }
 

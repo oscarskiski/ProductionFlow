@@ -212,20 +212,18 @@ async function existingKeys(table, column, values, chunkSize = 200) {
   return found
 }
 
-// Route an order to a department based on the Group column. First-match wins;
-// 'st' is intentionally checked after the wood keywords so things like
-// "Chair-ST" don't accidentally route to steel. Exact match on "Other" wins
-// first so custom orders are quarantined to the Other tab until someone maps
-// their parts manually.
+// Route an order to a department based on the Group column. Steel factory
+// only: "Frn & St", "Chr & St", "CNC & St", "Steel" and anything unknown go to
+// steel; only a "disp" keyword (without a steel keyword) routes to dispatch.
+// Exact match on "Other" wins first so custom orders are quarantined to the
+// Other tab until someone maps their parts manually.
 function detectDepartment(group) {
-  if (!group) return 'wood'
+  if (!group) return 'steel'
   const g = String(group).toLowerCase().trim()
   if (g === 'other') return 'other'
-  if (/furn|chair|moulder|cnc/.test(g)) return 'wood'
-  if (/st/.test(g)) return 'steel'
-  if (/uphol/.test(g)) return 'upholstery'
+  if (/\bst\b|steel/.test(g)) return 'steel'
   if (/disp/.test(g)) return 'dispatch'
-  return 'wood'
+  return 'steel'
 }
 
 // ============================================================
@@ -585,7 +583,7 @@ export async function importPartsMap(file, onProgress = () => {}) {
   }
 
   // Resolve each new part's department: machine.department of its first step
-  // → product.department → 'wood' (matches migration-015 backfill order).
+  // → product.department → 'steel' (steel factory only).
   const { data: machinesData, error: machErr } = await supabase
     .from('machines').select('name, department')
   if (machErr) throw wrap('Loading machines for dept stamping', machErr)
@@ -605,7 +603,7 @@ export async function importPartsMap(file, onProgress = () => {}) {
     const first = partFirstStep.get(k)
     const machDept = first ? machineDeptByName.get(first.machine_name) : null
     const prodDept = first ? productDeptByCode.get(first.productCode) : null
-    newParts.push({ ...p, department: machDept || prodDept || 'wood' })
+    newParts.push({ ...p, department: machDept || prodDept || 'steel' })
   })
   for (const part of chunk(newParts, 500)) {
     if (part.length === 0) continue

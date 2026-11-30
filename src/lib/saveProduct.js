@@ -1,19 +1,25 @@
 import { supabase } from './supabase'
 import { ACTIVE_DEPT_FILTER } from './departments'
 
-const STEP_COLS = 'id, part_id, sequence, machine_name, alt_machine_names, seconds_per_part, setup_time, wood_day_offset'
-const STEP_COLS_LEGACY = 'id, part_id, sequence, machine_name, alt_machine_names, seconds_per_part, setup_time'
+const STEP_COLS = 'id, part_id, sequence, machine_name, alt_machine_names, seconds_per_part, setup_time'
 
-// Insert machine_steps, tolerating a database that hasn't run migration 024 yet
-// (no wood_day_offset column). On that specific failure we strip the field and
-// retry so product saves keep working before the migration lands.
 async function insertMachineSteps(stepRows) {
-  let res = await supabase.from('machine_steps').insert(stepRows).select(STEP_COLS)
-  if (res.error && /wood_day_offset/.test(res.error.message || '')) {
-    const stripped = stepRows.map((r) => { const c = { ...r }; delete c.wood_day_offset; return c })
-    res = await supabase.from('machine_steps').insert(stripped).select(STEP_COLS_LEGACY)
-  }
-  return res
+  return supabase.from('machine_steps').insert(stepRows).select(STEP_COLS)
+}
+
+function chunk(arr, size) {
+  const out = []
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size))
+  return out
+}
+
+function wrap(op, err) {
+  if (!err) return null
+  const parts = [op, ':', err.message || String(err)]
+  if (err.code) parts.push(`(code ${err.code})`)
+  if (err.details) parts.push(`— ${err.details}`)
+  if (err.hint) parts.push(`hint: ${err.hint}`)
+  return new Error(parts.join(' '))
 }
 
 // createProductWithParts({ ... }) — single entry point used by the Products
@@ -26,7 +32,7 @@ async function insertMachineSteps(stepRows) {
 //     code, description,            // required
 //     abbreviations,                // string[]
 //     default_priority,             // 1-9, defaults to 5
-//     department,                   // 'steel' | 'wood' | 'upholstery' | 'dispatch'
+//     department,                   // 'steel' | 'dispatch'
 //                                   //   For multi-dept products this is the
 //                                   //   first tab added (legacy products.department
 //                                   //   column stays for folder/badge backward-
@@ -138,12 +144,6 @@ export async function createProductWithParts({
         alt_machine_names: cleanAlts,
         seconds_per_part: Number(s.seconds_per_part) || 0,
         setup_time: Number(s.setup_time) || 0,
-        // Wood conveyor v3: null = auto (compressed machine rank); a number pins
-        // this step to that day-offset. Only meaningful for wood steps.
-        wood_day_offset:
-          s.wood_day_offset != null && s.wood_day_offset !== ''
-            ? Number(s.wood_day_offset)
-            : null,
       })
     })
   })
@@ -203,9 +203,9 @@ export async function updateProductWithParts({
     .single()
   if (pErr) throw new Error(`Updating product: ${pErr.message}`)
 
-  // Only replace the parts the app shows. Wood / upholstery parts of a mixed
-  // product are hidden on screen, so they are not in `parts` — deleting them
-  // here would lose them for good.
+  // Only replace the parts the app shows. Inactive-department parts of a
+  // mixed product are hidden on screen, so they are not in `parts` —
+  // deleting them here would lose them for good.
   const { error: delErr } = await supabase.from('parts').delete()
     .eq('product_id', id).or(ACTIVE_DEPT_FILTER)
   if (delErr) throw new Error(`Clearing existing parts: ${delErr.message}`)
@@ -265,12 +265,6 @@ export async function updateProductWithParts({
         alt_machine_names: cleanAlts,
         seconds_per_part: Number(s.seconds_per_part) || 0,
         setup_time: Number(s.setup_time) || 0,
-        // Wood conveyor v3: null = auto (compressed machine rank); a number pins
-        // this step to that day-offset. Only meaningful for wood steps.
-        wood_day_offset:
-          s.wood_day_offset != null && s.wood_day_offset !== ''
-            ? Number(s.wood_day_offset)
-            : null,
       })
     })
   })
@@ -292,4 +286,82 @@ export async function deleteProduct(id) {
   if (!id) throw new Error('Product id is required')
   const { error } = await supabase.from('products').delete().eq('id', id)
   if (error) throw new Error(`Deleting product: ${error.message}`)
+}
+
+// Delete every product that has zero parts AND zero orders pointing at it.
+// Auto-stubs from the orders import that have since been replaced are the
+// targets here. Bowtie products are always protected (anything with "bowtie"
+// in code/description). Order-referenced products are skipped because the
+// orders_product_code_fkey constraint would block the delete anyway — those
+// stay until the referencing orders are deleted/reassigned. Reads the tables
+// directly (not the app cache), so parts of hidden departments still count.
+//
+// Returns { deleted, keptBowtie, keptOrderRef, total } for the UI.
+const BOWTIE_RE = /bowtie/i
+
+export async function deleteProductsWithoutParts() {
+  const PAGE = 1000
+
+  // 1. Product ids referenced by parts.
+  const partRefIds = new Set()
+  let from = 0
+  while (true) {
+    const { data, error } = await supabase
+      .from('parts').select('product_id').range(from, from + PAGE - 1)
+    if (error) throw wrap('Listing parts', error)
+    if (!data || data.length === 0) break
+    data.forEach((r) => { if (r.product_id) partRefIds.add(r.product_id) })
+    if (data.length < PAGE) break
+    from += PAGE
+  }
+
+  // 2. Product codes referenced by orders (orders.product_code → products.code).
+  const orderRefCodes = new Set()
+  from = 0
+  while (true) {
+    const { data, error } = await supabase
+      .from('orders').select('product_code').range(from, from + PAGE - 1)
+    if (error) throw wrap('Listing orders', error)
+    if (!data || data.length === 0) break
+    data.forEach((r) => { if (r.product_code) orderRefCodes.add(r.product_code) })
+    if (data.length < PAGE) break
+    from += PAGE
+  }
+
+  // 3. Walk every product, bucket into delete / bowtie-kept / order-kept.
+  const orphanIds = []
+  let totalProducts = 0
+  let keptBowtie = 0
+  let keptOrderRef = 0
+  from = 0
+  while (true) {
+    const { data, error } = await supabase
+      .from('products').select('id, code, description').range(from, from + PAGE - 1)
+    if (error) throw wrap('Listing products', error)
+    if (!data || data.length === 0) break
+    totalProducts += data.length
+    for (const r of data) {
+      if (partRefIds.has(r.id)) continue
+      const isBowtie = BOWTIE_RE.test(r.code || '') || BOWTIE_RE.test(r.description || '')
+      if (isBowtie) { keptBowtie++; continue }
+      if (orderRefCodes.has(r.code)) { keptOrderRef++; continue }
+      orphanIds.push(r.id)
+    }
+    if (data.length < PAGE) break
+    from += PAGE
+  }
+
+  // 4. Delete in chunks.
+  for (const c of chunk(orphanIds, 200)) {
+    if (c.length === 0) continue
+    const { error } = await supabase.from('products').delete().in('id', c)
+    if (error) throw wrap('Deleting orphan products', error)
+  }
+
+  return {
+    deleted: orphanIds.length,
+    keptBowtie,
+    keptOrderRef,
+    total: totalProducts,
+  }
 }

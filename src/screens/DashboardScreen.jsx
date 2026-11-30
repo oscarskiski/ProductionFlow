@@ -11,13 +11,10 @@ import { dayLabel, formatCR } from '../lib/priority'
 
 const DEPT_TAB_TO_DB = {
   steel: 'steel',
-  wood: 'wood',
-  uphol: 'upholstery',
   disp: 'dispatch',
 }
 import {
   Hammer,
-  Scissors,
   Activity,
   Truck,
   Layers,
@@ -49,8 +46,6 @@ import {
 
 const iconMap = {
   hammer: Hammer,
-  saw: Scissors,
-  thread: Activity,
   truck: Truck,
   layers: Layers,
   grid: Grid,
@@ -766,8 +761,6 @@ body { margin: 0; }
 /* Dept-pill = same shape as day-pill but tinted to the dept colour when
    active so the user can read at a glance which dept's grid is showing. */
 .day-pill.dept-pill[aria-pressed="true"].dept-steel { background: var(--blue); border-color: var(--blue); box-shadow: 0 2px 6px rgba(70,119,200,0.25); }
-.day-pill.dept-pill[aria-pressed="true"].dept-wood { background: var(--green); border-color: var(--green); box-shadow: 0 2px 6px rgba(76,175,106,0.25); }
-.day-pill.dept-pill[aria-pressed="true"].dept-upholstery { background: var(--amber); border-color: var(--amber); box-shadow: 0 2px 6px rgba(232,154,60,0.25); }
 .day-pill.dept-pill[aria-pressed="true"].dept-dispatch { background: var(--purple); border-color: var(--purple); box-shadow: 0 2px 6px rgba(139,95,191,0.25); }
 
 /* Department grouping in the Machine Load grid. Only renders when the user
@@ -784,8 +777,6 @@ body { margin: 0; }
   font-size: 10px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
 }
 .dept-group-head .pill.steel { background: var(--blue-soft); color: var(--blue); }
-.dept-group-head .pill.wood { background: var(--green-soft); color: var(--green); }
-.dept-group-head .pill.upholstery { background: var(--amber-soft); color: var(--amber); }
 .dept-group-head .pill.dispatch { background: var(--purple-soft); color: var(--purple); }
 .dept-group-head .count {
   font-size: 11px; color: var(--ink-3); font-weight: 600;
@@ -1127,7 +1118,10 @@ export default function DashboardScreen() {
     // Exclude orders awaiting reconciliation — they have no real product
     // linkage yet so their CR/bottleneck/dept stats would be misleading.
     const ready = enrichedOrders.filter((o) => !o.needs_review)
-    return dbDept ? ready.filter((o) => o.department === dbDept) : ready
+    // touched_departments (Group / routing based) rather than the stored
+    // department: older imports filed "Frn & St" orders under a dept that
+    // is now hidden.
+    return dbDept ? ready.filter((o) => (o.touched_departments || []).includes(dbDept)) : ready
   }, [enrichedOrders, dept])
 
   // Three mutually-exclusive buckets:
@@ -1175,9 +1169,11 @@ export default function DashboardScreen() {
   )
 
   const byDept = useMemo(() => {
-    const counts = { steel: 0, wood: 0, upholstery: 0, dispatch: 0, other: 0 }
+    const counts = { steel: 0, dispatch: 0, other: 0 }
     for (const o of activeOrders) {
-      if (counts[o.department] != null) counts[o.department]++
+      for (const d of (o.touched_departments || [])) {
+        if (counts[d] != null) counts[d]++
+      }
     }
     return counts
   }, [activeOrders])
@@ -1323,8 +1319,8 @@ export default function DashboardScreen() {
   // pattern: one pill per dept, click to switch which dept's machines are
   // visible. Keeps the grid focused on one dept at a time so the user
   // doesn't have to scroll through 70+ machine cards.
-  const DEPT_ORDER = ['steel', 'wood', 'upholstery', 'dispatch']
-  const DEPT_LABELS = { steel: 'Steel', wood: 'Wood', upholstery: 'Upholstery', dispatch: 'Dispatch' }
+  const DEPT_ORDER = ['steel', 'dispatch']
+  const DEPT_LABELS = { steel: 'Steel', dispatch: 'Dispatch' }
   const [loadDept, setLoadDept] = useState(() => {
     try {
       const v = localStorage.getItem('dashboard.machineLoadDept')
@@ -1349,7 +1345,7 @@ export default function DashboardScreen() {
   // Count machines per dept (active only) for the pill labels. Skips depts
   // with zero active machines.
   const deptCounts = useMemo(() => {
-    const counts = { steel: 0, wood: 0, upholstery: 0, dispatch: 0 }
+    const counts = { steel: 0, dispatch: 0 }
     for (const m of (machines || [])) {
       if (m.active === false) continue
       if (counts[m.department] != null) counts[m.department]++
@@ -1435,8 +1431,6 @@ export default function DashboardScreen() {
           <div className="dept-tabs">
             <button className="dept-tab" aria-pressed={dept === 'all'} onClick={() => setDept('all')}><I n="grid" s={14} /> All Depts</button>
             <button className="dept-tab" aria-pressed={dept === 'steel'} onClick={() => setDept('steel')}><I n="hammer" s={14} /> Steel</button>
-            <button className="dept-tab" aria-pressed={dept === 'wood'} onClick={() => setDept('wood')}><I n="saw" s={14} /> Wood</button>
-            <button className="dept-tab" aria-pressed={dept === 'uphol'} onClick={() => setDept('uphol')}><I n="thread" s={14} /> Upholstery</button>
             <button className="dept-tab" aria-pressed={dept === 'disp'} onClick={() => setDept('disp')}><I n="truck" s={14} /> Dispatching</button>
           </div>
 
@@ -1500,11 +1494,10 @@ export default function DashboardScreen() {
               meta={`${machines.filter((m) => m.department === 'steel').length} machines`}
             />
             <Stat
-              icon="saw"
-              lbl="Wood · active"
-              val={byDept.wood}
-              meta={`${machines.filter((m) => m.department === 'wood').length} machines`}
-              accent="green"
+              icon="truck"
+              lbl="Dispatch · active"
+              val={byDept.dispatch}
+              meta={`${machines.filter((m) => m.department === 'dispatch').length} machines`}
             />
           </div>
 

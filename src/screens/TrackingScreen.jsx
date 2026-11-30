@@ -11,7 +11,7 @@ import { markReadyForDispatch } from '../lib/orders'
 import { supabase } from '../lib/supabase'
 import { isoWeek, isoWeekDayToDate } from '../lib/scheduling'
 import {
-  Hammer, Scissors, Activity, Truck, Grid, Search,
+  Hammer, Truck, Grid, Search,
   ChevronRight, ChevronLeft, ChevronDown, Expand, Check, Minus, X, CalendarPlus, PackageCheck,
   CalendarDays, AlertTriangle, ClipboardCheck,
 } from 'lucide-react'
@@ -297,12 +297,10 @@ html, body {
 const DEPT_TABS = [
   { id: 'all', label: 'All Depts', Icon: Grid },
   { id: 'steel', label: 'Steel', Icon: Hammer },
-  { id: 'wood', label: 'Wood', Icon: Scissors },
-  { id: 'upholstery', label: 'Upholstery', Icon: Activity },
   { id: 'dispatch', label: 'Dispatch', Icon: Truck },
 ]
 
-const DEPT_ICON = { steel: Hammer, wood: Scissors, upholstery: Activity, dispatch: Truck, other: Grid }
+const DEPT_ICON = { steel: Hammer, dispatch: Truck, other: Grid }
 
 function weekChipClass(orderProdWeek, currentWeek) {
   if (orderProdWeek == null || currentWeek == null) return ''

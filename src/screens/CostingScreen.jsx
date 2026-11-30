@@ -5,7 +5,7 @@ import TopbarActions from '../components/TopbarActions'
 import { useAppData } from '../store/AppDataContext'
 import { computeProductLabour, formatRand } from '../lib/costing'
 import {
-  Hammer, Scissors, Activity, Truck, Grid, Search, X,
+  Hammer, Truck, Grid, Search, X,
   ChevronRight, AlertTriangle, Coins, Clock, Wrench,
 } from 'lucide-react'
 
@@ -16,8 +16,6 @@ import {
 const DEPT_TABS = [
   { id: 'all', label: 'All', Icon: Grid },
   { id: 'steel', label: 'Steel', Icon: Hammer },
-  { id: 'wood', label: 'Wood', Icon: Scissors },
-  { id: 'upholstery', label: 'Upholstery', Icon: Activity },
   { id: 'dispatch', label: 'Dispatch', Icon: Truck },
 ]
 
@@ -182,7 +180,7 @@ function ProductCostCard({ row, batchSize, open, onToggle }) {
 
 export default function CostingScreen() {
   const {
-    products, partsByProduct, stepsByPart, machineByName,
+    products, partsByProduct, stepsByPart, machineByName, deptsByCode,
     loading, error,
   } = useAppData()
 
@@ -205,7 +203,9 @@ export default function CostingScreen() {
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return rows
-      .filter((r) => dept === 'all' || r.product.department === dept)
+      // Routing depts as well as products.department: older products still
+      // carry an inactive department but route through steel machines.
+      .filter((r) => dept === 'all' || r.product.department === dept || deptsByCode?.get(r.product.code)?.has(dept))
       .filter((r) => {
         if (!q) return true
         return String(r.product.code || '').toLowerCase().includes(q) ||
@@ -213,7 +213,7 @@ export default function CostingScreen() {
       })
       // Most expensive first — surfaces the products worth pricing carefully.
       .sort((a, b) => b.labour.perUnit - a.labour.perUnit)
-  }, [rows, dept, query])
+  }, [rows, dept, query, deptsByCode])
 
   // Machines actually used in the visible products that have no rate set.
   const missingMachines = useMemo(() => {

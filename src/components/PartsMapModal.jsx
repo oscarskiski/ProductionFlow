@@ -128,7 +128,6 @@ const styles = `
 .pm-step.teal { background: rgba(45,170,170,0.14); color: rgb(30,140,140); }
 .pm-step.muted { background: var(--surface); color: var(--ink-3); border: 1px solid var(--hairline); }
 .pm-step .secs { font-weight: 700; font-variant-numeric: tabular-nums; }
-.pm-step .dayoff { font-weight: 800; font-variant-numeric: tabular-nums; padding: 1px 5px; border-radius: 5px; background: var(--green-soft); color: var(--green, #3a9d5a); letter-spacing: 0.02em; }
 .pm-route .arrow { color: var(--ink-3); }
 .pm-no-steps { font-size: 12px; color: var(--ink-3); font-style: italic; }
 .pm-no-product {
@@ -148,8 +147,6 @@ const styles = `
   font-size: 10px; font-weight: 700; letter-spacing: 0.06em;
 }
 .pm-section-label .badge.steel { background: var(--blue-soft); color: var(--blue); }
-.pm-section-label .badge.wood { background: var(--green-soft); color: var(--green); }
-.pm-section-label .badge.upholstery { background: var(--amber-soft); color: var(--amber); }
 .pm-section-label .badge.dispatch { background: var(--purple-soft); color: var(--purple); }
 .pm-section-label .badge.mixed,
 .pm-section-label .badge.no-routing { background: var(--red-soft); color: var(--red); }
@@ -165,8 +162,8 @@ export default function PartsMapModal({ productCode, onClose }) {
   )
 
   // Group parts by the dept(s) their machines belong to. A part whose first
-  // step is a steel welder goes into the Steel bucket; a part using a wood
-  // CNC into the Wood bucket. Parts that mix machines from multiple depts
+  // step is a steel welder goes into the Steel bucket; a dispatch-only part
+  // into the Dispatch bucket. Parts that mix machines from multiple depts
   // (rare) appear in a "Mixed" bucket so the user can see something's off.
   const groupedParts = useMemo(() => {
     if (!product) return []
@@ -299,9 +296,6 @@ export default function PartsMapModal({ productCode, onClose }) {
                                     {s.machine_name}
                                     {s.seconds_per_part > 0 && <span className="secs">{s.seconds_per_part}s</span>}
                                     {s.setup_time > 0 && <span className="secs">+{s.setup_time}m SU</span>}
-                                    {s.wood_day_offset != null && machineByName?.get(s.machine_name)?.department === 'wood' && (
-                                      <span className="dayoff" title={`Pinned to conveyor day +${s.wood_day_offset}`}>d+{s.wood_day_offset}</span>
-                                    )}
                                   </span>
                                   {i < pt.steps.length - 1 && <ArrowRight size={11} className="arrow" />}
                                 </span>

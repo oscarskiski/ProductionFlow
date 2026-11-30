@@ -14,8 +14,6 @@ import {
   X,
   ShieldCheck,
   Hammer,
-  Scissors,
-  Activity,
   Truck,
   Users,
   UserPlus,
@@ -42,14 +40,13 @@ import { useTheme } from '../lib/useTheme'
 const ROLES = ['Boss', 'Manager', 'Worker']
 const DEPT_META = [
   { id: 'steel', label: 'Steel', icon: Hammer, color: '#4677c8' },
-  { id: 'wood', label: 'Wood', icon: Scissors, color: '#4caf6a' },
-  { id: 'uphol', label: 'Upholstery', icon: Activity, color: '#8b5fbf' },
   { id: 'disp', label: 'Dispatching', icon: Truck, color: '#e89a3c' },
 ]
 // UI dept id → value stored in DB columns (department_settings.department,
-// employees.departments[]).
-const DEPT_DB_NAME = { steel: 'steel', wood: 'wood', uphol: 'upholstery', disp: 'dispatch' }
-const DEPT_UI_NAME = { steel: 'steel', wood: 'wood', upholstery: 'uphol', dispatch: 'disp' }
+// employees.departments[]). Values of hidden departments pass through
+// unchanged, so saving an employee never drops them.
+const DEPT_DB_NAME = { steel: 'steel', disp: 'dispatch' }
+const DEPT_UI_NAME = { steel: 'steel', dispatch: 'disp' }
 const dbDeptsToUi = (arr) => (arr || []).map((d) => DEPT_UI_NAME[d] || d).filter(Boolean)
 const uiDeptsToDb = (arr) => (arr || []).map((d) => DEPT_DB_NAME[d] || d).filter(Boolean)
 
@@ -65,8 +62,6 @@ const toUiEmployee = (row) => ({
 
 const INITIAL_DEPTS = [
   { id: 'steel', allowedRoles: ['Boss', 'Manager', 'Worker'], enabled: true },
-  { id: 'wood', allowedRoles: ['Boss', 'Manager', 'Worker'], enabled: true },
-  { id: 'uphol', allowedRoles: ['Boss', 'Manager', 'Worker'], enabled: true },
   { id: 'disp', allowedRoles: ['Boss', 'Manager'], enabled: true },
 ]
 
@@ -146,8 +141,6 @@ html, body {
 .dept-tag { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 999px; background: var(--surface-2); color: var(--ink-2); border: 1px solid var(--hairline); }
 .dept-tag .ic { width: 11px; height: 11px; }
 .dept-tag.steel { background: var(--blue-soft); color: var(--blue); border-color: rgba(70,119,200,0.2); }
-.dept-tag.wood { background: var(--green-soft); color: var(--green); border-color: rgba(76,175,106,0.22); }
-.dept-tag.uphol { background: var(--purple-soft); color: var(--purple); border-color: rgba(139,95,191,0.22); }
 .dept-tag.disp { background: var(--amber-soft); color: var(--amber); border-color: rgba(232,154,60,0.24); }
 
 .pin-status { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px; align-self: flex-start; }
@@ -207,8 +200,6 @@ html, body {
 .dept-row.disabled { opacity: 0.55; }
 .dept-icon { width: 36px; height: 36px; border-radius: 12px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .dept-icon.steel { background: var(--blue-soft); color: var(--blue); }
-.dept-icon.wood { background: var(--green-soft); color: var(--green); }
-.dept-icon.uphol { background: var(--purple-soft); color: var(--purple); }
 .dept-icon.disp { background: var(--amber-soft); color: var(--amber); }
 
 .dept-info .dept-name { font-size: 15px; font-weight: 600; color: var(--ink); letter-spacing: -0.01em; }
@@ -604,7 +595,7 @@ export default function OptionsScreen() {
   const [departments, setDepartments] = useState(INITIAL_DEPTS)
   const [formOpen, setFormOpen] = useState(false)
   const [editingId, setEditingId] = useState(null)
-  const [bufferDays, setBufferDays] = useState({}) // { steel: 3, wood: 3, uphol: 3, disp: 3 }
+  const [bufferDays, setBufferDays] = useState({}) // { steel: 3, disp: 3 }
   const [bufferBusy, setBufferBusy] = useState(null) // id of dept currently saving
   const { confirm, dialog: confirmDialog } = useConfirm()
 

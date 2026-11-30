@@ -1,5 +1,6 @@
 import { supabase } from './supabase'
 import { isoWeekDayToDate } from './scheduling'
+import { ACTIVE_DEPARTMENTS } from './departments'
 
 // ============================================================
 // Scheduling engine — dispatches orders to per-machine clock-time slots.
@@ -773,14 +774,28 @@ export function buildScheduleRows({
 // them, but if it didn't fire (older rows, schema-drift, etc.) this catches
 // them. validStepIds = the set of step ids the caller knows about (typically
 // AppDataContext.machineSteps). Returns the number of rows deleted.
+// The cache only holds active-department steps, so every candidate is
+// re-checked against machine_steps itself — rows of hidden departments' steps
+// that still exist are never treated as orphans.
 export async function cleanupOrphanScheduleRows({ validStepIds, weekDates = null } = {}) {
   if (!validStepIds || validStepIds.size === 0) return 0
   let q = supabase.from('schedule').select('id, machine_step_id').eq('status', 'queued')
   if (weekDates && weekDates.length > 0) q = q.in('scheduled_date', weekDates)
   const { data, error } = await q
   if (error) throw new Error(`Auditing schedule: ${error.message}`)
-  const orphanIds = (data || [])
+  const candidates = (data || [])
     .filter((r) => r.machine_step_id && !validStepIds.has(r.machine_step_id))
+  if (candidates.length === 0) return 0
+  const candidateStepIds = [...new Set(candidates.map((r) => r.machine_step_id))]
+  const existingStepIds = new Set()
+  for (let i = 0; i < candidateStepIds.length; i += 200) {
+    const { data: found, error: sErr } = await supabase
+      .from('machine_steps').select('id').in('id', candidateStepIds.slice(i, i + 200))
+    if (sErr) throw new Error(`Checking machine steps: ${sErr.message}`)
+    for (const s of found || []) existingStepIds.add(s.id)
+  }
+  const orphanIds = candidates
+    .filter((r) => !existingStepIds.has(r.machine_step_id))
     .map((r) => r.id)
   if (orphanIds.length === 0) return 0
   const { error: delErr } = await supabase.from('schedule').delete().in('id', orphanIds)
@@ -792,7 +807,8 @@ export async function cleanupOrphanScheduleRows({ validStepIds, weekDates = null
 // orders first (regardless of scheduled_date — overflowed rows on later weeks
 // must be wiped too, otherwise the unique (machine_id, scheduled_date,
 // position) constraint will collide on next regenerate). Started/paused/
-// completed rows are never touched.
+// completed rows are never touched, and neither are rows on machines of
+// hidden (inactive) departments.
 //
 // After the delete, we shift each new row's `position` past the max position
 // of any REMAINING row on the same (machine, date). Without this, the engine
@@ -801,10 +817,14 @@ export async function cleanupOrphanScheduleRows({ validStepIds, weekDates = null
 export async function writeScheduleRows({ orderIds, rows, onProgress = () => {} }) {
   onProgress({ stage: 'clearing', current: 0, total: rows.length })
   if (orderIds && orderIds.length > 0) {
+    const { data: activeMachines, error: mErr } = await supabase
+      .from('machines').select('id').in('department', ACTIVE_DEPARTMENTS)
+    if (mErr) throw new Error(`Loading machines: ${mErr.message}`)
     const { error: delErr } = await supabase
       .from('schedule')
       .delete()
       .in('order_id', orderIds)
+      .in('machine_id', (activeMachines || []).map((m) => m.id))
       .eq('status', 'queued')
     if (delErr) throw new Error(`Clearing existing queued schedule: ${delErr.message}`)
   }
