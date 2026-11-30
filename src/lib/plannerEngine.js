@@ -1,24 +1,32 @@
 // ============================================================
 // Planner (trial) engine — pure, no React, no Supabase.
 //
-// Ported from the week-planner prototype. Two halves:
-//   1. buildPlannerJobs(): turn orders + product routings (from the
-//      AppDataContext cache) into "jobs" — one per (order, machine step) with
-//      units left to make, a duration in minutes, the machines that can run it
-//      and its predecessors (previous step of the part; assembly parts wait for
-//      the last step of every other part).
-//   2. planWeek(): simulate Mon–Fri. Each machine works through its queue for
-//      the day; a step starts when the machine is free and its predecessor
-//      (+ travel minutes) is done; work pauses over breaks; what doesn't fit
-//      moves to the next day (Friday's leftovers go to "next week"). The
-//      user's trial choices (pins, queue orders, machine moves, machines down,
-//      operators) are applied on top.
+// Ported from the approved week-planner prototype (v8). Three parts:
+//   1. prepareBoard() / weekDaysFor() / doneByOrderStepFrom(): turn the
+//      AppDataContext cache (orders, tracks, schedule, holidays) into the
+//      board for one ISO week: which orders start that week, the suggested
+//      day for each, ship dates, priority rank and colour. ONE map (`info`)
+//      holds the per-order derived fields; every view reads from it.
+//   2. buildPlannerJobs(): one job per (order, machine step) with the units
+//      still to make, its duration, the machines that can run it and its
+//      predecessors (previous step; assembly waits for every other part).
+//   3. planWeek(): simulate Mon–Fri. Each machine works through its queue;
+//      a step starts when the machine is free and the step before it (+travel)
+//      is fully done; work pauses over breaks (drawn as pieces). A job that
+//      doesn't fit runs until the end of the shift (if at least MIN_SPLIT
+//      minutes fit) and the rest continues FIRST THING next day; the next
+//      steps wait until the whole step is done. The user's trial choices
+//      (pins, queue orders, machine moves, machines down, operators) are
+//      applied on top.
 //
 // Shifts are passed in as numbers (minutes after midnight) so this module
 // stays free of the app's Supabase-importing libs and can be tested in Node.
 // ============================================================
 
 const EPS = 1e-6
+export const MIN_SPLIT = 10   // minutes: shorter gaps at the end of the day stay empty
+export const N_COLORS = 12    // --pl-c1 … --pl-c12
+const MANUAL_WELDER = /^welder /i   // "Welder Arrie" etc. — not "Robot Welder 1400"
 
 /** Convert a shift like scheduleEngine.SHIFTS.monThu ('HH:MM' strings) using
  *  the caller's timeToMin into { start, end, breaks: [[from, to, label]] }. */
@@ -47,38 +55,173 @@ export function skipBreaks(t, sh) {
 }
 
 /** Run `dur` minutes of work from `start`, pausing over breaks.
- *  Returns the end minute, or null when it doesn't fit before shift end. */
+ *  Returns { end, segs: [[from, to], …] } (the pieces between breaks), or
+ *  null when it doesn't fit before shift end. */
 export function placeWork(start, dur, sh) {
   let t = skipBreaks(Math.max(start, sh.start), sh)
   let left = dur
+  const segs = []
   while (left > EPS) {
     if (t >= sh.end) return null
     const nb = sh.breaks.filter((b) => b[0] > t).map((b) => b[0])
     const step = Math.min(left, Math.min(sh.end, ...nb) - t)
+    segs.push([t, t + step])
     t += step
     left -= step
     if (left > EPS) t = skipBreaks(t, sh)
   }
-  return t <= sh.end + EPS ? t : null
+  if (t > sh.end + EPS) return null
+  return { end: t, segs: segs.length ? segs : [[t, t]] }
 }
 
-/** Work minutes available from `start` until shift end (breaks excluded). */
-export function workLeft(start, sh) {
+/** Work from `start` until the end of the shift (for a job split across days). */
+export function fillToEnd(start, sh) {
   let t = skipBreaks(Math.max(start, sh.start), sh)
-  let total = 0
+  let worked = 0
+  const segs = []
   while (t < sh.end) {
-    const nb = sh.breaks.filter((b) => b[0] > t).map((b) => b[0])
-    const blockEnd = Math.min(sh.end, ...nb)
-    total += blockEnd - t
-    t = skipBreaks(blockEnd, sh)
-    if (blockEnd >= sh.end) break
+    const stop = Math.min(sh.end, ...sh.breaks.filter((b) => b[0] > t).map((b) => b[0]))
+    segs.push([t, stop])
+    worked += stop - t
+    t = skipBreaks(stop, sh)
   }
-  return total
+  return { segs, worked }
 }
 
-/** Minute when `work` minutes have been done starting at `start` (assumes it fits). */
-function endAfter(start, work, sh) {
-  return placeWork(start, work, sh) ?? sh.end
+// ------------------------------------------------------------ dates (pure copies)
+
+const pad2 = (n) => String(n).padStart(2, '0')
+export const toDateStr = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+
+/** Same maths as scheduling.isoWeekDayToDate (copied so Node can test it). */
+export function isoWeekDayToDate(year, week, day) {
+  const jan4 = new Date(year, 0, 4)
+  const jan4Dow = jan4.getDay() === 0 ? 7 : jan4.getDay()
+  const monday1 = new Date(jan4)
+  monday1.setDate(jan4.getDate() - jan4Dow + 1)
+  const target = new Date(monday1)
+  target.setDate(monday1.getDate() + (week - 1) * 7 + (day - 1))
+  return target
+}
+
+/** ISO year + week of a date (the ISO year is the year of that week's Thursday). */
+export function isoYearWeek(date) {
+  const thu = new Date(date.getFullYear(), date.getMonth(), date.getDate())
+  const dow = thu.getDay() || 7
+  thu.setDate(thu.getDate() + 4 - dow)
+  // Day of year of that Thursday (UTC maths so daylight saving can't shift it).
+  const doy = Math.round((Date.UTC(thu.getFullYear(), thu.getMonth(), thu.getDate()) - Date.UTC(thu.getFullYear(), 0, 1)) / 86400000)
+  return { year: thu.getFullYear(), week: Math.floor(doy / 7) + 1 }
+}
+
+export function addWeeks({ year, week }, delta) {
+  const monday = isoWeekDayToDate(year, week, 1)
+  monday.setDate(monday.getDate() + delta * 7)
+  return isoYearWeek(monday)
+}
+
+// ------------------------------------------------------------ data → board
+
+/** Steel track start wins; else the order's own prod_week / prod_day. */
+export function plannedStart(o, tracksByOrderId) {
+  const t = tracksByOrderId?.get(o.id)?.get('steel')
+  if (t && t.prod_week != null) return { week: t.prod_week, day: t.prod_day }
+  return { week: o.prod_week ?? null, day: o.prod_day ?? null }
+}
+
+/** prod_day 1–5 = Mon–Fri → 0–4. Missing → Monday; weekend → Friday. */
+export const dayIndexOf = (prodDay) => (prodDay == null ? 0 : Math.max(0, Math.min(4, prodDay - 1)))
+
+/** Ship date for the planning year. send_week has no year, so pick the year
+ *  that keeps it within half a year of the planned week (as orderSendDate). */
+export function shipDateFor(o, year, week) {
+  if (o.send_week == null || o.send_day == null) return null
+  let y = year
+  if (o.send_week - week < -26) y = year + 1
+  else if (o.send_week - week > 26) y = year - 1
+  return isoWeekDayToDate(y, o.send_week, o.send_day)
+}
+
+/** The app's priority order (scheduleEngine.comparePriority): manual rank, then CR. */
+export function defaultCompare(a, b) {
+  const aR = a?.priority_rank, bR = b?.priority_rank
+  if (aR != null && bR != null) { if (aR !== bR) return aR - bR }
+  else if (aR != null) return -1
+  else if (bR != null) return 1
+  const aCR = (a?.cr != null && Number.isFinite(a.cr)) ? a.cr : Infinity
+  const bCR = (b?.cr != null && Number.isFinite(b.cr)) ? b.cr : Infinity
+  if (aCR === bCR) return 0
+  return aCR - bCR
+}
+
+/** Units already made per (order, step) — summed schedule.qty_done. */
+export function doneByOrderStepFrom(schedule) {
+  const m = new Map()
+  for (const r of schedule || []) {
+    const qd = r.qty_done ?? 0
+    if (!r.order_id || !r.machine_step_id || qd <= 0) continue
+    const k = `${r.order_id}::${r.machine_step_id}`
+    m.set(k, (m.get(k) || 0) + qd)
+  }
+  return m
+}
+
+/** Mon–Fri of an ISO week: [{ date, shift, holiday: false | name }]. */
+export function weekDaysFor({ year, week, shifts, holidays }) {
+  const hol = new Map((holidays || []).map((h) => [h.date, h.name || 'Public holiday']))
+  return [1, 2, 3, 4, 5].map((dow) => {
+    const date = isoWeekDayToDate(year, week, dow)
+    return { date, shift: dow === 5 ? shifts.fri : shifts.monThu, holiday: hol.get(toDateStr(date)) || false }
+  })
+}
+
+/**
+ * Which orders are on the board for an ISO week and everything derived per order.
+ * @param orders  enriched orders (open + closed; closed ones are dropped here)
+ * @param pins    trial pins { orderId: dayIdx } — lets a "not planned yet" order join the board
+ * @returns { open, weekCounts, boardOrders, unplanned, relevant, info: Map<id, {
+ *            order, suggested (0–4 | null), shipDate (Date|null), shipOffset, rank, color }>, orderRank }
+ */
+export function prepareBoard({ orders, tracksByOrderId, year, week, pins = {}, compare = defaultCompare }) {
+  const open = (orders || []).filter((o) => o.status !== 'completed' && !o.shipped_at)
+  const start = new Map(open.map((o) => [o.id, plannedStart(o, tracksByOrderId)]))
+  const weekCounts = new Map()
+  for (const s of start.values()) if (s.week != null) weekCounts.set(s.week, (weekCounts.get(s.week) || 0) + 1)
+  const boardOrders = open.filter((o) => start.get(o.id).week === week)
+  const unplanned = open.filter((o) => start.get(o.id).week == null)
+  const relevant = [...boardOrders, ...unplanned.filter((o) => pins[o.id] != null)]
+  const monday = isoWeekDayToDate(year, week, 1)
+  const ship = new Map(relevant.map((o) => [o.id, shipDateFor(o, year, week)]))
+  const ranked = [...relevant].sort((a, b) => {
+    const p = compare(a, b)
+    if (p) return p
+    const sa = ship.get(a.id)?.getTime() ?? Infinity
+    const sb = ship.get(b.id)?.getTime() ?? Infinity
+    if (sa !== sb) return sa - sb
+    return String(a.kwitasie_nr ?? a.id).localeCompare(String(b.kwitasie_nr ?? b.id))
+  })
+  const orderRank = Object.fromEntries(ranked.map((o, i) => [o.id, i]))
+  const info = new Map()
+  for (const o of relevant) {
+    const s = start.get(o.id)
+    const sd = ship.get(o.id)
+    info.set(o.id, {
+      order: o,
+      suggested: s.week === week ? dayIndexOf(s.day) : null,
+      shipDate: sd,
+      shipOffset: sd ? Math.round((sd - monday) / 86400000) : null,   // 0–4 this week, 7+ next week
+      rank: orderRank[o.id],
+      color: `var(--pl-c${(orderRank[o.id] % N_COLORS) + 1})`,
+    })
+  }
+  return { open, weekCounts, boardOrders, unplanned, relevant, info, orderRank }
+}
+
+/** Start day for an order under a trial: the user's pin, else the suggestion. */
+export function effDayOf(trial, info, oid) {
+  const p = trial?.pins?.[oid]
+  if (p != null) return p
+  return info.get(oid)?.suggested ?? null
 }
 
 // ------------------------------------------------------------ jobs
@@ -103,6 +246,7 @@ export function buildPlannerJobs({
   const jobs = {}
   const jobsByOrder = {}
   const routes = {}
+  // Step value wins when set; otherwise the machine's setup_time_min.
   const setupOf = effectiveSetup || ((s, m) => ((s.setup_time && s.setup_time > 0) ? s.setup_time : (m?.setup_time_min || 0)))
   const usable = (name) => {
     const m = machineByName.get(name)
@@ -133,14 +277,18 @@ export function buildPlannerJobs({
         // Pool = primary + alternatives that exist (and are switched on).
         const pool = [...new Set([s.machine_name, ...(Array.isArray(s.alt_machine_names) ? s.alt_machine_names : [])]
           .map((n) => (n == null ? '' : String(n).trim())).filter(Boolean))]
+        // No step has alternatives filled in yet, so for the trial the manual
+        // welders ("Welder <name>", not the robots) can stand in for each other.
+        if (MANUAL_WELDER.test(s.machine_name || '')) {
+          for (const name of machineByName.keys()) if (MANUAL_WELDER.test(name) && !pool.includes(name)) pool.push(name)
+        }
         const alts = pool.filter(usable)
         const machine = alts[0] || s.machine_name
         if (units <= 0 || secs <= 0) {
           rp.steps.push({ stepId: s.id, machine, job: null, reason: units <= 0 ? 'done' : 'noTime' })
           return
         }
-        const mRow = machineByName.get(machine)
-        const setup = setupOf(s, mRow)
+        const setup = setupOf(s, machineByName.get(machine))
         const id = `${o.id}/${s.id}`
         jobs[id] = {
           id, order: o.id, stepId: s.id, pi, si: rp.steps.length, part: part.name, asm: !!part.is_assembly,
@@ -201,19 +349,21 @@ export function operatorFor(state, opsByMachine, d, id, m) {
 // ------------------------------------------------------------ scheduler
 
 /**
- * Simulate one day.
+ * Simulate one day (port of the prototype's simulateDay).
  * @param ctx  { jobs, state, opsByMachine, machineOrder, orderRank, travel }
  * @param day  { d, shift, holiday }
  * @param ids  job ids to run today (carried first)
- * @param carried  ids carried in from the previous day (keep their order, run first)
- * @param remain   { id: minutes left } for jobs that were part-done yesterday
+ * @param carried  ids carried in from the previous day (they keep their order and go first)
+ * @param remIn    Map<id, minutes still to do> for jobs carried in
+ * @returns { d, sh, holiday, mids, queue, where, placed: { id: { start, end, segs, worked, partial? } },
+ *            spilled, carry, remIn, remOut, util, carriedIn, conflicts, byOp, moved, noMachine }
  */
-export function simulateDay(ctx, day, ids, carried, remain = {}) {
+export function simulateDay(ctx, day, ids, carried, remIn = new Map()) {
   const { jobs, state, opsByMachine = {}, machineOrder = [], orderRank = {}, travel = 3 } = ctx
   const d = day.d
   const sh = day.shift
   const today = new Set(ids)
-  const durOf = (id) => remain[id] ?? jobs[id].dur
+  const durOf = (id) => (remIn.has(id) ? remIn.get(id) : jobs[id].dur)
   const cIdx = new Map(carried.map((id, i) => [id, i]))
   const key = (id) => (cIdx.has(id)
     ? [0, cIdx.get(id), 0, 0]
@@ -224,11 +374,12 @@ export function simulateDay(ctx, day, ids, carried, remain = {}) {
     return 0
   }
 
-  // Holiday: no capacity — everything moves on.
+  // Holiday: no capacity — everything moves on, unchanged.
   if (day.holiday || !sh) {
+    const carry = [...ids].sort(cmp)
     return {
       d, sh, holiday: day.holiday || true, mids: [], queue: {}, where: {}, placed: {}, spilled: new Set(ids),
-      carry: [...ids].sort(cmp), remainOut: { ...pick(remain, ids) }, util: {}, carriedIn: new Set(carried),
+      carry, remIn, remOut: new Map(carry.map((id) => [id, durOf(id)])), util: {}, carriedIn: new Set(carried),
       conflicts: [], byOp: {}, moved: new Set(), noMachine: new Set(),
     }
   }
@@ -258,22 +409,22 @@ export function simulateDay(ctx, day, ids, carried, remain = {}) {
   for (const m of mids) {
     const own = byM[m] || []
     const set = new Set(own)
-    const ov = ((state.queues?.[d] || {})[m] || []).filter((id) => set.has(id))
+    const ov = [...new Set(((state.queues?.[d] || {})[m] || []).filter((id) => set.has(id)))]
     const ovs = new Set(ov)
-    queue[m] = [...new Set([...ov, ...own.filter((id) => !ovs.has(id)).sort(cmp)])]
+    queue[m] = [...ov, ...own.filter((id) => !ovs.has(id)).sort(cmp)]
     ptr[m] = 0
     free[m] = sh.start
   }
 
-  const placed = {}, spilled = new Set(), remainOut = {}
+  const placed = {}, spilled = new Set(), remOut = new Map()
   const spill = (id) => {
-    if (spilled.has(id) || (placed[id] && !placed[id].partial)) return
+    if (spilled.has(id) || placed[id]) return
     spilled.add(id)
     jobs[id].succs.forEach((s) => today.has(s) && spill(s))
   }
-  noMachine.forEach(spill)
+  // A step can start once the steps before it are fully done today.
   const ready = (id) => jobs[id].preds.every((p) => !today.has(p) || (placed[p] && !placed[p].partial))
-  const dayWork = workMinutes(sh)
+  noMachine.forEach(spill)
 
   for (let guard = 0; guard < 50000; guard++) {
     let best = null, blocked = false
@@ -283,27 +434,27 @@ export function simulateDay(ctx, day, ids, carried, remain = {}) {
       if (ptr[m] >= q.length) continue
       const id = q[ptr[m]]
       if (!ready(id)) { blocked = true; continue }
-      const predEnd = Math.max(-1, ...jobs[id].preds.filter((p) => today.has(p) && placed[p]).map((p) => placed[p].end + travel))
+      const predEnd = Math.max(-1, ...jobs[id].preds.filter((p) => today.has(p)).map((p) => placed[p].end + travel))
       const start = skipBreaks(Math.max(free[m], predEnd), sh)
       if (!best || start < best.start) best = { m, id, start }
     }
     if (best) {
-      const dur = durOf(best.id)
-      const end = placeWork(best.start, dur, sh)
-      if (end != null) {
-        placed[best.id] = { start: best.start, end, work: dur }
-        free[best.m] = end
-      } else if (dur > dayWork - EPS) {
-        // Longer than a whole day: run what fits, the rest carries on tomorrow.
-        const fit = workLeft(best.start, sh)
-        if (fit > EPS) {
-          placed[best.id] = { start: best.start, end: endAfter(best.start, fit, sh), work: fit, partial: true }
-          free[best.m] = placed[best.id].end
-          remainOut[best.id] = Math.round((dur - fit) * 10) / 10
-        }
-        spill(best.id)
+      const id = best.id
+      const dur = durOf(id)
+      const run = placeWork(best.start, dur, sh)
+      if (run) {
+        placed[id] = { start: run.segs[0][0], end: run.end, segs: run.segs, worked: dur }
+        free[best.m] = run.end
       } else {
-        spill(best.id)
+        const fill = fillToEnd(best.start, sh)
+        if (fill.worked >= MIN_SPLIT) {
+          // Run until the end of the day; the rest continues tomorrow and the
+          // next steps wait for it.
+          placed[id] = { start: fill.segs[0][0], end: fill.segs[fill.segs.length - 1][1], segs: fill.segs, worked: fill.worked, partial: true }
+          free[best.m] = sh.end
+          remOut.set(id, Math.round((dur - fill.worked) * 1000) / 1000)
+          jobs[id].succs.forEach((s) => today.has(s) && spill(s))
+        } else spill(id)
       }
       ptr[best.m]++
       continue
@@ -321,13 +472,14 @@ export function simulateDay(ctx, day, ids, carried, remain = {}) {
     if (!fixed) { mids.forEach((m) => queue[m].slice(ptr[m]).forEach(spill)); break }
   }
 
-  // Jobs that spilled without running keep whatever was left from before.
-  for (const id of spilled) if (remainOut[id] == null && remain[id] != null) remainOut[id] = remain[id]
-
+  const avail = workMinutes(sh)
   const util = {}
-  for (const m of mids) util[m] = dayWork > 0 ? queue[m].filter((id) => placed[id]).reduce((s, id) => s + placed[id].work, 0) / dayWork : 0
+  for (const m of mids) util[m] = avail > 0 ? queue[m].filter((id) => placed[id]).reduce((s, id) => s + placed[id].worked, 0) / avail : 0
+  // Carried to tomorrow: jobs with no machine, part-done jobs (their rest) and
+  // jobs that didn't start — in queue order, so leftovers go first next morning.
   const nm = new Set(noMachine)
-  const carry = [...noMachine, ...mids.flatMap((m) => queue[m].filter((id) => spilled.has(id) && !nm.has(id)))]
+  const carry = [...noMachine, ...mids.flatMap((m) => queue[m].filter((id) => (spilled.has(id) || placed[id]?.partial) && !nm.has(id)))]
+  for (const id of carry) if (!remOut.has(id)) remOut.set(id, durOf(id))
 
   // Operator double-bookings across machines.
   const byOp = {}
@@ -347,37 +499,31 @@ export function simulateDay(ctx, day, ids, carried, remain = {}) {
     }
   }
   return {
-    d, sh, holiday: false, mids, queue, where, placed, spilled, carry, remainOut, util,
+    d, sh, holiday: false, mids, queue, where, placed, spilled, carry, remIn, remOut, util,
     carriedIn: new Set(carried), conflicts, byOp, moved: new Set(moved), noMachine: nm,
   }
 }
 
-function pick(obj, ids) {
-  const out = {}
-  for (const id of ids) if (obj[id] != null) out[id] = obj[id]
-  return out
-}
-
 /**
- * Plan a whole week.
+ * Plan a whole week (port of the prototype's recompute).
  * @param ctx   { jobs, jobsByOrder, state, opsByMachine, machineOrder, orderRank, travel }
  * @param days  [{ shift, holiday }] × 5 (Mon..Fri); holiday = false | name
  * @param orderDays  [{ id, day }] — orders on the board and the day (0–4) each starts
- * @returns { days: [dayResult], nextWeek: [ids], nextRemain, finish: { orderId: dayIdx | 5 (next week) | -1 } }
+ * @returns { days, nextWeek: [ids], nextRemain: Map, finish: { orderId: dayIdx | 5 (next week) | -1 } }
  */
 export function planWeek(ctx, days, orderDays) {
   const { jobsByOrder, orderRank = {} } = ctx
   const out = []
   let carried = []
-  let remain = {}
+  let rem = new Map()
   const sorted = [...orderDays].sort((a, b) => (orderRank[a.id] ?? 1e9) - (orderRank[b.id] ?? 1e9))
   for (let d = 0; d < days.length; d++) {
-    const fresh = sorted.filter((o) => o.day === d).flatMap((o) => jobsByOrder[o.id] || [])
     const carrySet = new Set(carried)
-    const r = simulateDay(ctx, { ...days[d], d }, [...carried, ...fresh.filter((id) => !carrySet.has(id))], carried, remain)
+    const fresh = sorted.filter((o) => o.day === d).flatMap((o) => jobsByOrder[o.id] || []).filter((id) => !carrySet.has(id))
+    const r = simulateDay(ctx, { ...days[d], d }, [...carried, ...fresh], carried, rem)
     out.push(r)
     carried = r.carry
-    remain = r.remainOut
+    rem = r.remOut
   }
   const finish = {}
   const nextSet = new Set(carried)
@@ -388,7 +534,34 @@ export function planWeek(ctx, days, orderDays) {
     if (ids.some((id) => nextSet.has(id))) f = days.length
     finish[o.id] = f
   }
-  return { days: out, nextWeek: carried, nextRemain: remain, finish }
+  return { days: out, nextWeek: carried, nextRemain: rem, finish }
+}
+
+/** Orders on the board with the day each starts under a trial. */
+export function orderDaysFor(relevant, info, trial) {
+  return relevant.map((o) => ({ id: o.id, day: effDayOf(trial, info, o.id) })).filter((x) => x.day != null)
+}
+
+/**
+ * The whole pipeline the screen runs for one week + trial state:
+ * board (orders, suggested days, ranks, colours) → jobs → week plan.
+ * Everything is in memory; the screen and the Node checks call this same function.
+ */
+export function planTrial({
+  orders, tracksByOrderId, year, week, compare, trial,
+  productByCode, partsByProduct, stepsByPart, machineByName, doneByOrderStep, effectiveSetup,
+  days, opsByMachine = {}, machineOrder = [], travel = 3,
+}) {
+  const st = normaliseTrial(trial)
+  const board = prepareBoard({ orders, tracksByOrderId, year, week, pins: st.pins, compare })
+  const built = buildPlannerJobs({
+    orders: board.relevant, productByCode, partsByProduct, stepsByPart, machineByName, doneByOrderStep, effectiveSetup,
+  })
+  const plan = planWeek(
+    { jobs: built.jobs, jobsByOrder: built.jobsByOrder, state: st, opsByMachine, machineOrder, orderRank: board.orderRank, travel },
+    days, orderDaysFor(board.relevant, board.info, st),
+  )
+  return { board, jobs: built.jobs, jobsByOrder: built.jobsByOrder, routes: built.routes, plan }
 }
 
 /** Total jobs that move to a later day or next week (used for toasts). */
