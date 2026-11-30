@@ -5,6 +5,7 @@ import DashboardScreen from './screens/DashboardScreen'
 import PriorityScreen from './screens/PriorityScreen'
 import ScheduleScreen from './screens/ScheduleScreen'
 import ConstraintScreen from './screens/ConstraintScreen'
+import PlannerScreen from './screens/PlannerScreen'
 import WeekPlanScreen from './screens/WeekPlanScreen'
 import DispatchScreen from './screens/DispatchScreen'
 import TrackingScreen from './screens/TrackingScreen'
@@ -39,6 +40,11 @@ function App() {
         <Route path="/priority" element={<PriorityScreen />} />
         <Route path="/schedule" element={<ScheduleScreen />} />
         <Route path="/constraint" element={<ConstraintScreen />} />
+        <Route path="/planner" element={
+          <RoleGate allow={['Boss', 'Manager']}>
+            <PlannerScreen />
+          </RoleGate>
+        } />
         <Route path="/week" element={<WeekPlanScreen />} />
         <Route path="/dispatch" element={<DispatchScreen />} />
         <Route path="/tracking" element={<TrackingScreen />} />

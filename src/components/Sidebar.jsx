@@ -22,6 +22,7 @@ import {
   GitMerge,
   Coins,
   Gauge,
+  CalendarRange,
 } from 'lucide-react'
 
 const iconMap = {
@@ -43,6 +44,7 @@ const iconMap = {
   merge: GitMerge,
   coins: Coins,
   gauge: Gauge,
+  planner: CalendarRange,
 }
 
 function I({ n, s = 16, w = 1.8 }) {
@@ -293,6 +295,7 @@ const sections = [
       { id: 'reconcile', to: '/reconcile', label: 'Reconcile', icon: 'merge', roles: ['Boss', 'Manager'], badgeKey: 'needsReview' },
       { id: 'week', to: '/week', label: 'Week Plan', icon: 'cal' },
       { id: 'sched', to: '/schedule', label: 'Schedule', icon: 'wave' },
+      { id: 'planner', to: '/planner', label: 'Planner (trial)', icon: 'planner', roles: ['Boss', 'Manager'] },
       { id: 'drum', to: '/constraint', label: 'The Constraint', icon: 'gauge', roles: ['Boss', 'Manager'] },
     ],
   },

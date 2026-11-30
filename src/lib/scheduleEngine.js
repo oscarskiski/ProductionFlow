@@ -43,7 +43,7 @@ import { ACTIVE_DEPARTMENTS } from './departments'
 // it physically moves from one machine to the next (forklift, conveyor,
 // manual carry). Flat constant across all machines for now — refine to per-
 // machine if shops with very different layouts need it later.
-const INTER_STEP_TRAVEL_MIN = 3
+export const INTER_STEP_TRAVEL_MIN = 3
 
 // ---------- lot streaming (transfer batches) ----------
 // Large part quantities are split into smaller sub-batches that flow through
