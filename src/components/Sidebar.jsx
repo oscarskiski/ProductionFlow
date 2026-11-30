@@ -331,7 +331,7 @@ function formatToday(d) {
 export default function Sidebar() {
   const navigate = useNavigate()
   const user = getCurrentUser()
-  const { isLoading, lastSynced, orders } = useAppData()
+  const { isLoading, lastSynced, orders, signedOut } = useAppData()
   const { unread: msgUnread } = useMessages()
   // Live counters surfaced as sidebar badges. Lookup by `badgeKey` on each
   // nav item — keeps the sections config declarative. Reconcile badge counts
@@ -340,8 +340,9 @@ export default function Sidebar() {
   const liveBadges = {
     needsReview: (orders || []).filter((o) => o.needs_review).length,
   }
-  const handleLogout = () => {
-    signOut()
+  const handleLogout = async () => {
+    await signOut()
+    signedOut()
     navigate('/login')
   }
   // Flattened, role-filtered destinations for the mobile bottom bar — same

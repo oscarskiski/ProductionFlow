@@ -1,54 +1,51 @@
 import { supabase } from './supabase'
 
-const SELECT = 'id, name, role, departments, pin'
+// Employees are only reachable through Boss-only database functions (see
+// scripts/sql/01_secure_login_setup.sql). PINs never leave the database —
+// rows carry `pin_set` instead.
 
 export async function listEmployees() {
-  const { data, error } = await supabase
-    .from('employees')
-    .select(SELECT)
-    .order('name', { ascending: true })
+  const { data, error } = await supabase.rpc('list_employees')
   if (error) throw new Error(`Listing employees: ${error.message}`)
   return data || []
 }
 
-export async function addEmployee({ name, role, departments, pin }) {
-  const cleanName = String(name || '').trim()
-  if (!cleanName) throw new Error('Employee name is required')
-  if (!role) throw new Error('Role is required')
-  const payload = {
-    name: cleanName,
-    role,
-    departments: Array.isArray(departments) ? departments : [],
-    pin: pin ? String(pin) : null,
-  }
-  const { data, error } = await supabase
-    .from('employees')
-    .insert(payload)
-    .select(SELECT)
-    .single()
-  if (error) throw new Error(`Adding employee: ${error.message}`)
-  return data
+async function save(id, { name, role, departments, pin }) {
+  const { data: newId, error } = await supabase.rpc('save_employee', {
+    p_id: id,
+    p_name: String(name || '').trim(),
+    p_role: role,
+    p_departments: Array.isArray(departments) ? departments : [],
+    p_pin: pin ? String(pin) : null,
+  })
+  if (error) throw new Error(error.message)
+  const rows = await listEmployees()
+  return rows.find((r) => r.id === newId)
 }
 
-// `patch` may include any of { name, role, departments, pin }.
-// Pass pin: null to clear; omit pin to leave unchanged.
+export async function addEmployee({ name, role, departments, pin }) {
+  if (!String(name || '').trim()) throw new Error('Employee name is required')
+  if (!role) throw new Error('Role is required')
+  try {
+    return await save(null, { name, role, departments, pin })
+  } catch (e) {
+    throw new Error(`Adding employee: ${e.message}`, { cause: e })
+  }
+}
+
+// `patch` must include name, role and departments; include `pin` only to
+// change it (omitted = keep the current PIN).
 export async function updateEmployee(id, patch) {
   if (!id) throw new Error('Employee id is required')
-  const clean = { ...patch }
-  if (clean.name != null) clean.name = String(clean.name).trim()
-  if (clean.pin === '') clean.pin = null
-  const { data, error } = await supabase
-    .from('employees')
-    .update(clean)
-    .eq('id', id)
-    .select(SELECT)
-    .single()
-  if (error) throw new Error(`Updating employee: ${error.message}`)
-  return data
+  try {
+    return await save(id, patch)
+  } catch (e) {
+    throw new Error(`Updating employee: ${e.message}`, { cause: e })
+  }
 }
 
 export async function deleteEmployee(id) {
   if (!id) throw new Error('Employee id is required')
-  const { error } = await supabase.from('employees').delete().eq('id', id)
+  const { error } = await supabase.rpc('delete_employee', { p_id: id })
   if (error) throw new Error(`Deleting employee: ${error.message}`)
 }

@@ -1,7 +1,8 @@
 import { useState, useEffect, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Hammer, Axe, Scissors, Truck, Delete, Shield, Clock } from 'lucide-react'
-import { signIn, getCurrentUser } from '../lib/auth'
+import { signIn } from '../lib/auth'
+import { useAppData } from '../store/AppDataContext'
 
 /* ──────────────── Icons (Lucide-style, hand-tuned) ──────────────── */
 const Icon = ({ name, size = 22, stroke = 2 }) => {
@@ -198,6 +199,7 @@ function PinPad({ value, onChange, onSubmit, error }) {
 /* ──────────────── Login Screen ──────────────── */
 export default function LoginScreen() {
   const navigate = useNavigate();
+  const { user, signedIn } = useAppData();
   const [dept, setDept] = useState('upholstery');
   const [role, setRole] = useState('worker');
   const [pin, setPin] = useState('');
@@ -227,10 +229,10 @@ export default function LoginScreen() {
     return 'Night · Plant 2';
   }, [now]);
 
-  // Auto-skip the login screen if we already have a saved session.
+  // Skip the login screen once the database has confirmed a login.
   useEffect(() => {
-    if (getCurrentUser()) navigate('/dashboard');
-  }, []);
+    if (user) navigate('/dashboard');
+  }, [user]);
 
   const submit = async () => {
     if (pin.length !== PIN_LENGTH || loading) return;
@@ -242,7 +244,7 @@ export default function LoginScreen() {
         setTimeout(() => { setError(false); setPin(''); setLoading(false); }, 600);
         return;
       }
-      navigate('/dashboard');
+      signedIn(session); // the effect above moves on to the dashboard
     } catch (e) {
       alert(`Sign-in failed: ${e?.message || e}`);
       setLoading(false);

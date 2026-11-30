@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import { supabase } from '../lib/supabase'
+import { verifySession } from '../lib/auth'
 import {
   bottleneckMinutes,
   minutesToWorkDays,
@@ -143,7 +144,9 @@ export function AppDataProvider({ children }) {
           }),
         loadAll('machines', '*'),
         loadAll('customers', 'id, code, name'),
-        loadAll('employees', 'id, name, role, departments, pin'),
+        // Employees (and their PINs) are no longer readable from the browser;
+        // the Options screen uses the Boss-only functions in lib/employees.
+        Promise.resolve([]),
         loadAll('public_holidays', 'date, name'),
         loadAll('department_settings', 'department, buffer_days'),
         loadAll('folders', 'id, name, department, created_at'),
@@ -184,7 +187,31 @@ export function AppDataProvider({ children }) {
     }
   }, [])
 
-  useEffect(() => { reload() }, [reload])
+  // Data only loads for a login the database has confirmed — without one the
+  // database rules return nothing anyway. null = still checking.
+  const [user, setUser] = useState(null)
+  const [sessionChecked, setSessionChecked] = useState(false)
+  const [sessionError, setSessionError] = useState(null)
+
+  const checkSession = useCallback(async () => {
+    setSessionError(null)
+    try {
+      setUser(await verifySession())
+      setSessionChecked(true)
+    } catch (err) {
+      setSessionError(err.message || String(err))
+    }
+  }, [])
+
+  useEffect(() => { checkSession() }, [checkSession])
+  useEffect(() => { if (user) reload() }, [user?.id, reload]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // LoginScreen / Sidebar call these so the data follows the login.
+  const signedIn = useCallback((session) => setUser(session), [])
+  const signedOut = useCallback(() => {
+    setUser(null)
+    setLastSynced(null)
+  }, [])
 
   // Optimistic local-state patches — used by ProductsScreen so saving one
   // product doesn't re-fetch every table. We update products/parts/machineSteps
@@ -670,6 +697,7 @@ export function AppDataProvider({ children }) {
     productionCompleteByOrderId,
     loading, isLoading: loading, error, lastSynced,
     reload, refresh: reload,
+    user, signedIn, signedOut,
     getOrdersForWeek, getProductWithParts,
     applyProductSave, applyProductDelete, applyProductMove, applyProductPatch,
     applyMachineUpsert, applyMachineDelete, applyMachineReorder,
@@ -682,12 +710,18 @@ export function AppDataProvider({ children }) {
     holidays, bufferDays, folders, schedule, orderTracks, enrichedOrders,
     tracksByOrderId, productionCompleteByOrderId,
     loading, error, lastSynced, reload, getOrdersForWeek, getProductWithParts,
+    user, signedIn, signedOut,
     applyProductSave, applyProductDelete, applyProductMove, applyProductPatch, applyFolderAdd, applyFolderUpdate, applyFolderDelete,
     applyMachineUpsert, applyMachineDelete, applyMachineReorder,
     applyScheduleRegenerate, applyScheduleByOrders, applyScheduleRowUpdate, applyScheduleReschedule,
     applyOrdersReconciled, applyOrderUpdate, applyOrderInsert, applyOrdersDelete,
     lookups,
   ])
+
+  if (sessionError) return <FullScreenError message={sessionError} onRetry={checkSession} />
+  if (!sessionChecked) return <FullScreenLoader />
+  // Not logged in: render the app (its routes send everyone to /login).
+  if (!user) return <AppDataContext.Provider value={value}>{children}</AppDataContext.Provider>
 
   // Gate the app behind a loader on the very first fetch only. Subsequent
   // refresh() calls keep the existing UI mounted so a CSV import doesn't blank

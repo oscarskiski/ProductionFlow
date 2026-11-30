@@ -1,4 +1,5 @@
-import { Routes, Route, Navigate } from 'react-router-dom'
+import { Routes, Route, Navigate, Outlet } from 'react-router-dom'
+import { useAppData } from './store/AppDataContext'
 import LoginScreen from './screens/LoginScreen'
 import DashboardScreen from './screens/DashboardScreen'
 import PriorityScreen from './screens/PriorityScreen'
@@ -21,12 +22,21 @@ import RoleGate from './components/RoleGate'
 import DailyCheckModal from './components/DailyCheckModal'
 import { MessagesProvider } from './store/MessagesContext'
 
+// Every screen except Login needs a login the database has confirmed.
+function RequireLogin() {
+  const { user } = useAppData()
+  return user ? <Outlet /> : <Navigate to="/login" replace />
+}
+
 function App() {
+  const { user } = useAppData()
   return (
     <div className="min-h-screen" style={{ backgroundColor: '#F5F3EF' }}>
-      <MessagesProvider>
+      {/* Keyed on the login so messages reload for whoever signs in. */}
+      <MessagesProvider key={user?.id || 'signed-out'}>
       <Routes>
         <Route path="/login" element={<LoginScreen />} />
+        <Route element={<RequireLogin />}>
         <Route path="/dashboard" element={<DashboardScreen />} />
         <Route path="/priority" element={<PriorityScreen />} />
         <Route path="/schedule" element={<ScheduleScreen />} />
@@ -76,9 +86,10 @@ function App() {
           </RoleGate>
         } />
         <Route path="/mes-station" element={<MESStationScreen />} />
+        </Route>
         <Route path="/" element={<Navigate to="/login" replace />} />
       </Routes>
-      <DailyCheckModal />
+      {user && <DailyCheckModal />}
       </MessagesProvider>
     </div>
   )

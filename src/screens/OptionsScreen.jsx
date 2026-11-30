@@ -53,16 +53,14 @@ const DEPT_UI_NAME = { steel: 'steel', wood: 'wood', upholstery: 'uphol', dispat
 const dbDeptsToUi = (arr) => (arr || []).map((d) => DEPT_UI_NAME[d] || d).filter(Boolean)
 const uiDeptsToDb = (arr) => (arr || []).map((d) => DEPT_DB_NAME[d] || d).filter(Boolean)
 
-// Build a UI-shape employee object from a DB row. The raw `pin` is kept on
-// the object because Options is Boss-only (see App.jsx RoleGate) and Bosses
-// want to see every employee's PIN.
+// Build a UI-shape employee object from a DB row. PINs are stored hashed and
+// never sent to the browser, so only whether one is set is known.
 const toUiEmployee = (row) => ({
   id: row.id,
   name: row.name,
   role: row.role,
   depts: dbDeptsToUi(row.departments),
-  pin: row.pin || null,
-  pinSet: !!row.pin,
+  pinSet: !!row.pin_set,
 })
 
 const INITIAL_DEPTS = [
@@ -301,14 +299,7 @@ function EmployeeCard({ employee, onEdit, onDelete }) {
       <div className={`pin-status ${employee.pinSet ? 'set' : 'unset'}`}>
         {employee.pinSet
           ? (
-            <>
-              <Check size={11} strokeWidth={2.4} className="ic" />
-              PIN:&nbsp;
-              <span style={{
-                fontFamily: 'ui-monospace, "JetBrains Mono", monospace',
-                fontSize: 13, letterSpacing: '0.18em', fontWeight: 700,
-              }}>{employee.pin}</span>
-            </>
+            <><Check size={11} strokeWidth={2.4} className="ic" />PIN set</>
           )
           : (<><X size={11} strokeWidth={2.4} className="ic" />PIN not set</>)}
       </div>
