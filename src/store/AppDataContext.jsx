@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import { supabase } from '../lib/supabase'
 import { verifySession } from '../lib/auth'
+import { filterToActive } from '../lib/departments'
 import {
   bottleneckMinutes,
   minutesToWorkDays,
@@ -167,18 +168,24 @@ export function AppDataProvider({ children }) {
         { data: hData }, { data: bData }, { data: fData }, { data: schData },
         { data: otData },
       ]
-      setOrders(o.data || [])
-      setProducts(p.data || [])
-      setParts(pt.data || [])
-      setMachineSteps(ms.data || [])
-      setMachines(m.data || [])
+      // Steel factory only: hide wood / upholstery rows (see lib/departments).
+      const active = filterToActive({
+        machines: m.data || [], parts: pt.data || [], machineSteps: ms.data || [],
+        products: p.data || [], orders: o.data || [], folders: f.data || [],
+        schedule: sch.data || [], orderTracks: ot.data || [], bufferDays: b.data || [],
+      })
+      setOrders(active.orders)
+      setProducts(active.products)
+      setParts(active.parts)
+      setMachineSteps(active.machineSteps)
+      setMachines(active.machines)
       setCustomers(c.data || [])
       setEmployees(e.data || [])
       setHolidays(h.data || [])
-      setBufferDays(b.data || [])
-      setFolders(f.data || [])
-      setSchedule(sch.data || [])
-      setOrderTracks(ot.data || [])
+      setBufferDays(active.bufferDays)
+      setFolders(active.folders)
+      setSchedule(active.schedule)
+      setOrderTracks(active.orderTracks)
       setLastSynced(new Date())
     } catch (err) {
       setError(err.message || String(err))

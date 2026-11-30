@@ -1,4 +1,5 @@
 import { supabase } from './supabase'
+import { ACTIVE_DEPT_FILTER } from './departments'
 
 const STEP_COLS = 'id, part_id, sequence, machine_name, alt_machine_names, seconds_per_part, setup_time, wood_day_offset'
 const STEP_COLS_LEGACY = 'id, part_id, sequence, machine_name, alt_machine_names, seconds_per_part, setup_time'
@@ -202,7 +203,11 @@ export async function updateProductWithParts({
     .single()
   if (pErr) throw new Error(`Updating product: ${pErr.message}`)
 
-  const { error: delErr } = await supabase.from('parts').delete().eq('product_id', id)
+  // Only replace the parts the app shows. Wood / upholstery parts of a mixed
+  // product are hidden on screen, so they are not in `parts` — deleting them
+  // here would lose them for good.
+  const { error: delErr } = await supabase.from('parts').delete()
+    .eq('product_id', id).or(ACTIVE_DEPT_FILTER)
   if (delErr) throw new Error(`Clearing existing parts: ${delErr.message}`)
 
   // Drop blank names, then dedupe by name — the DB has a unique
