@@ -5,7 +5,8 @@ import { supabase } from './supabase'
 // send pushes. A device subscribes once; the subscription is stored in the
 // push_subscriptions table and the Edge Function fans a notification out to all
 // of them whenever a message is posted.
-const VAPID_PUBLIC_KEY = 'BNY14v0L_mZhm90gYHc_fjrzDWYH8KE52JriBUKOLSdkpKugr9UbdqvifCYBJIaiqImoZmvOuZh71MXjQ9yaAcI'
+// Rotated 2026-11-30 (the old private key had leaked).
+const VAPID_PUBLIC_KEY = 'BDh1se0oFDzbrqKFMOrKlO_BWFIeFvZpFzbl7-OZNkkKI6BC7Yr2II5n84oTSWBLWgWOkhhZXE_XXJ0pMm3YHrY'
 
 export function pushSupported() {
   return typeof window !== 'undefined'
@@ -35,6 +36,16 @@ function urlBase64ToUint8Array(base64String) {
   return arr
 }
 
+// A subscription made with an older key can no longer receive pushes, so
+// treat it as missing.
+function usesCurrentKey(sub) {
+  const key = sub?.options?.applicationServerKey
+  if (!key) return true // browser doesn't expose it — assume fine
+  const a = new Uint8Array(key)
+  const b = urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
+  return a.length === b.length && a.every((v, i) => v === b[i])
+}
+
 export async function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return null
   const base = import.meta.env.BASE_URL // '/' in dev, '/ProductionFlow/' in prod
@@ -62,6 +73,10 @@ export async function enablePush(user) {
   await navigator.serviceWorker.ready
 
   let sub = await reg.pushManager.getSubscription()
+  if (sub && !usesCurrentKey(sub)) {
+    try { await sub.unsubscribe() } catch { /* ignore */ }
+    sub = null
+  }
   if (!sub) {
     sub = await reg.pushManager.subscribe({
       userVisibleOnly: true,
@@ -102,7 +117,7 @@ export async function pushStatus() {
   try {
     const reg = await navigator.serviceWorker.getRegistration()
     const sub = reg && await reg.pushManager.getSubscription()
-    return sub ? 'on' : 'off'
+    return sub && usesCurrentKey(sub) ? 'on' : 'off'
   } catch {
     return 'off'
   }

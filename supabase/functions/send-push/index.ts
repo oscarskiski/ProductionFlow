@@ -6,6 +6,9 @@
 //   VAPID_PUBLIC_KEY   – the public VAPID key (same one shipped in the app)
 //   VAPID_PRIVATE_KEY  – the private VAPID key (NEVER put this in the app)
 //   VAPID_SUBJECT      – e.g. mailto:you@yourdomain.com  (any contact URL/mailto)
+//   PUSH_WEBHOOK_SECRET – shared with the database trigger (Vault secret
+//                         'push_webhook_secret', see scripts/sql/04). Requests
+//                         without it are refused, so outsiders can't send pushes.
 // SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are injected automatically.
 //
 // Deploy with JWT verification OFF so the database webhook can call it:
@@ -19,11 +22,15 @@ const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
 const VAPID_PUBLIC = Deno.env.get('VAPID_PUBLIC_KEY')!
 const VAPID_PRIVATE = Deno.env.get('VAPID_PRIVATE_KEY')!
 const VAPID_SUBJECT = Deno.env.get('VAPID_SUBJECT') ?? 'mailto:admin@productionflow.app'
+const WEBHOOK_SECRET = Deno.env.get('PUSH_WEBHOOK_SECRET') ?? ''
 
 webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC, VAPID_PRIVATE)
 const supabase = createClient(SUPABASE_URL, SERVICE_KEY)
 
 Deno.serve(async (req) => {
+  if (!WEBHOOK_SECRET || req.headers.get('x-push-secret') !== WEBHOOK_SECRET) {
+    return new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 })
+  }
   try {
     const payload = await req.json().catch(() => ({}))
     // Database webhook shape: { type, table, record, old_record }. Also accept
