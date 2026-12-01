@@ -18,6 +18,9 @@
 //      steps wait until the whole step is done. The user's trial choices
 //      (pins, queue orders, machine moves, machines down, operators) are
 //      applied on top.
+//   4. planWeekChain(): plan a few weeks in a row so Friday's leftovers start
+//      next Monday (first, before that week's own work), each week with its
+//      own trial, days and board.
 //
 // Shifts are passed in as numbers (minutes after midnight) so this module
 // stays free of the app's Supabase-importing libs and can be tested in Node.
@@ -211,10 +214,19 @@ export function prepareBoard({ orders, tracksByOrderId, year, week, pins = {}, c
       shipDate: sd,
       shipOffset: sd ? Math.round((sd - monday) / 86400000) : null,   // 0–4 this week, 7+ next week
       rank: orderRank[o.id],
-      color: `var(--pl-c${(orderRank[o.id] % N_COLORS) + 1})`,
+      color: colorForOrder(o.id),
     })
   }
   return { open, weekCounts, boardOrders, unplanned, relevant, info, orderRank }
+}
+
+/** Order colour derived from the order id, so an order keeps its colour in
+ *  every week (also when its work carries into the next week). */
+export function colorForOrder(id) {
+  let h = 0
+  const s = String(id)
+  for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) >>> 0
+  return `var(--pl-c${(h % N_COLORS) + 1})`
 }
 
 /** Start day for an order under a trial: the user's pin, else the suggestion. */
@@ -509,17 +521,26 @@ export function simulateDay(ctx, day, ids, carried, remIn = new Map()) {
  * @param ctx   { jobs, jobsByOrder, state, opsByMachine, machineOrder, orderRank, travel }
  * @param days  [{ shift, holiday }] × 5 (Mon..Fri); holiday = false | name
  * @param orderDays  [{ id, day }] — orders on the board and the day (0–4) each starts
- * @returns { days, nextWeek: [ids], nextRemain: Map, finish: { orderId: dayIdx | 5 (next week) | -1 } }
+ * @param carryIn    job ids left over from last week (they go first on Monday, in this order);
+ *                   their jobs must be in ctx.jobs / ctx.jobsByOrder
+ * @param remIn      Map<id, minutes still to do> for the carried-in jobs
+ * @returns { days, nextWeek: [ids], nextRemain: Map, carryIn: [ids], carryInRemain: Map,
+ *            finish: { orderId: dayIdx | 5 (next week) | -1 } } — finish also covers
+ *            orders that only appear through carryIn
  */
-export function planWeek(ctx, days, orderDays) {
-  const { jobsByOrder, orderRank = {} } = ctx
+export function planWeek(ctx, days, orderDays, carryIn = [], remIn = new Map()) {
+  const { jobs, jobsByOrder, orderRank = {} } = ctx
   const out = []
-  let carried = []
-  let rem = new Map()
+  const cin = [...new Set(carryIn)].filter((id) => jobs[id])
+  const rem0 = new Map(cin.map((id) => [id, remIn.has(id) ? remIn.get(id) : jobs[id].dur]))
+  const inSet = new Set(cin)
+  let carried = cin
+  let rem = rem0
   const sorted = [...orderDays].sort((a, b) => (orderRank[a.id] ?? 1e9) - (orderRank[b.id] ?? 1e9))
   for (let d = 0; d < days.length; d++) {
     const carrySet = new Set(carried)
-    const fresh = sorted.filter((o) => o.day === d).flatMap((o) => jobsByOrder[o.id] || []).filter((id) => !carrySet.has(id))
+    const fresh = sorted.filter((o) => o.day === d).flatMap((o) => jobsByOrder[o.id] || [])
+      .filter((id) => !carrySet.has(id) && !inSet.has(id))
     const r = simulateDay(ctx, { ...days[d], d }, [...carried, ...fresh], carried, rem)
     out.push(r)
     carried = r.carry
@@ -527,14 +548,16 @@ export function planWeek(ctx, days, orderDays) {
   }
   const finish = {}
   const nextSet = new Set(carried)
-  for (const o of orderDays) {
-    const ids = jobsByOrder[o.id] || []
+  const finishOrders = new Set(orderDays.map((o) => o.id))
+  for (const id of cin) finishOrders.add(jobs[id].order)
+  for (const oid of finishOrders) {
+    const ids = jobsByOrder[oid] || cin.filter((id) => jobs[id].order === oid)
     let f = -1
     for (const r of out) if (ids.some((id) => r.placed[id])) f = r.d
     if (ids.some((id) => nextSet.has(id))) f = days.length
-    finish[o.id] = f
+    finish[oid] = f
   }
-  return { days: out, nextWeek: carried, nextRemain: rem, finish }
+  return { days: out, nextWeek: carried, nextRemain: rem, carryIn: cin, carryInRemain: rem0, finish }
 }
 
 /** Orders on the board with the day each starts under a trial. */
@@ -550,18 +573,116 @@ export function orderDaysFor(relevant, info, trial) {
 export function planTrial({
   orders, tracksByOrderId, year, week, compare, trial,
   productByCode, partsByProduct, stepsByPart, machineByName, doneByOrderStep, effectiveSetup,
-  days, opsByMachine = {}, machineOrder = [], travel = 3,
+  days, opsByMachine = {}, machineOrder = [], travel = 3, carry = null,
 }) {
   const st = normaliseTrial(trial)
   const board = prepareBoard({ orders, tracksByOrderId, year, week, pins: st.pins, compare })
   const built = buildPlannerJobs({
     orders: board.relevant, productByCode, partsByProduct, stepsByPart, machineByName, doneByOrderStep, effectiveSetup,
   })
+  // Work carried in from last week: merge its jobs, routes and order info so
+  // every view can show those orders too (they keep their colour and ship date).
+  const jobs = carry ? { ...carry.jobs, ...built.jobs } : built.jobs
+  const jobsByOrder = carry ? { ...carry.jobsByOrder, ...built.jobsByOrder } : built.jobsByOrder
+  const routes = carry ? { ...carry.routes, ...built.routes } : built.routes
+  const info = new Map(board.info)
+  const carriedOrders = []
+  if (carry) {
+    const monday = isoWeekDayToDate(year, week, 1)
+    for (const [oid, inf] of carry.info) {
+      carriedOrders.push(oid)
+      if (info.has(oid)) { info.set(oid, { ...info.get(oid), carried: true }); continue }
+      info.set(oid, {
+        ...inf, suggested: null, carried: true,
+        shipOffset: inf.shipDate ? Math.round((inf.shipDate - monday) / 86400000) : null,
+      })
+    }
+  }
+  const skip = carry?.plannedBefore
+  const orderDays = orderDaysFor(board.relevant, board.info, st).filter((x) => !skip || !skip.has(x.id))
   const plan = planWeek(
-    { jobs: built.jobs, jobsByOrder: built.jobsByOrder, state: st, opsByMachine, machineOrder, orderRank: board.orderRank, travel },
-    days, orderDaysFor(board.relevant, board.info, st),
+    { jobs, jobsByOrder, state: st, opsByMachine, machineOrder, orderRank: board.orderRank, travel },
+    days, orderDays, carry?.ids || [], carry?.rem || new Map(),
   )
-  return { board, jobs: built.jobs, jobsByOrder: built.jobsByOrder, routes: built.routes, plan }
+  return { board: { ...board, info, carriedOrders }, jobs, jobsByOrder, routes, plan, orderDays }
+}
+
+/**
+ * What a planned week hands to the next week: the leftover job ids (in order),
+ * their remaining minutes, and the jobs / routes / order info of those orders.
+ * @param res   planTrial() result
+ * @param wk    { year, week, days } of the planned week
+ * @param plannedBefore  Set of order ids already started in earlier weeks of a chain
+ */
+export function carryFrom(res, { year, week, days }, plannedBefore = new Set()) {
+  const { plan, jobs, jobsByOrder, routes, board, orderDays = [] } = res
+  const ids = [...plan.nextWeek]
+  const cj = {}, cjo = {}, cr = {}, ci = new Map()
+  for (const oid of new Set(ids.map((id) => jobs[id].order))) {
+    for (const id of jobsByOrder[oid] || []) cj[id] = jobs[id]
+    cjo[oid] = jobsByOrder[oid] || []
+    if (routes[oid]) cr[oid] = routes[oid]
+    const inf = board.info.get(oid)
+    if (inf) ci.set(oid, inf)
+  }
+  for (const id of ids) cj[id] ||= jobs[id]
+  const before = new Set(plannedBefore)
+  for (const o of orderDays) before.add(o.id)
+  let lastDay = (days?.length || 5) - 1
+  while (lastDay > 0 && days?.[lastDay]?.holiday) lastDay--
+  return {
+    ids, rem: new Map(plan.nextRemain), jobs: cj, jobsByOrder: cjo, routes: cr, info: ci,
+    plannedBefore: before, from: { year, week, lastDay },
+  }
+}
+
+const nowMs = () => (globalThis.performance?.now ? globalThis.performance.now() : Date.now())
+
+/**
+ * Plan consecutive weeks so work that doesn't finish by Friday carries into
+ * the next ISO week. Starts at the earliest week (at most `maxBack` weeks
+ * before the selected one) that has orders to plan, skips weeks with nothing
+ * on the board and nothing carried, and passes each week's leftovers into the
+ * next. Each week uses ITS OWN trial (trialFor(year, week)), days and board.
+ *
+ * @param args  everything planTrial takes except year/week/trial/days/carry, plus
+ *              { year, week, trialFor, shifts, holidays, maxBack = 6, includeTarget = true }
+ * @returns { carry (into the selected week, or null), result (selected week's planTrial,
+ *            when includeTarget), weeks: [{ year, week, skipped?, orders, carryIn, carryOut, ms }] }
+ */
+export function planWeekChain({
+  year, week, trialFor, shifts, holidays, maxBack = 6, includeTarget = true, ...common
+}) {
+  const weeks = []
+  let carry = null
+  let started = false
+  const trialOf = (wk) => normaliseTrial(trialFor ? trialFor(wk.year, wk.week) : null)
+  for (let k = maxBack; k >= 1; k--) {
+    const wk = addWeeks({ year, week }, -k)
+    const t0 = nowMs()
+    const trial = trialOf(wk)
+    if (!carry?.ids.length) {
+      const b = prepareBoard({ orders: common.orders, tracksByOrderId: common.tracksByOrderId, year: wk.year, week: wk.week, pins: trial.pins, compare: common.compare })
+      const todo = b.relevant.filter((o) => !carry?.plannedBefore.has(o.id))
+      if (!todo.length) {
+        if (started) weeks.push({ ...wk, skipped: true, orders: 0, carryIn: 0, carryOut: 0, ms: nowMs() - t0 })
+        continue
+      }
+    }
+    started = true
+    const days = weekDaysFor({ year: wk.year, week: wk.week, shifts, holidays })
+    const res = planTrial({ ...common, year: wk.year, week: wk.week, trial, days, carry })
+    carry = carryFrom(res, { ...wk, days }, carry?.plannedBefore)
+    weeks.push({ ...wk, orders: res.orderDays.length, carryIn: res.plan.carryIn.length, carryOut: carry.ids.length, ms: nowMs() - t0 })
+  }
+  let result = null
+  if (includeTarget) {
+    const t0 = nowMs()
+    const days = weekDaysFor({ year, week, shifts, holidays })
+    result = planTrial({ ...common, year, week, trial: trialOf({ year, week }), days, carry })
+    weeks.push({ year, week, orders: result.orderDays.length, carryIn: result.plan.carryIn.length, carryOut: result.plan.nextWeek.length, ms: nowMs() - t0 })
+  }
+  return { carry, result, weeks }
 }
 
 /** Total jobs that move to a later day or next week (used for toasts). */

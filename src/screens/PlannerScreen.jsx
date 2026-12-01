@@ -4,7 +4,7 @@ import TopbarActions from '../components/TopbarActions'
 import { useAppData } from '../store/AppDataContext'
 import { SHIFTS, timeToMin, comparePriority, INTER_STEP_TRAVEL_MIN } from '../lib/scheduleEngine'
 import {
-  planTrial, weekDaysFor, doneByOrderStepFrom, shiftToMinutes, normaliseTrial, machineOf, isDown, operatorFor,
+  planTrial, planWeekChain, weekDaysFor, doneByOrderStepFrom, shiftToMinutes, normaliseTrial, machineOf, isDown, operatorFor,
   spillCount, dayPeak, effDayOf, isoYearWeek, addWeeks, EMPTY_TRIAL,
 } from '../lib/plannerEngine'
 import {
@@ -151,13 +151,40 @@ export default function PlannerScreen() {
   const trial = useMemo(() => trialsByWeek[weekKey] ?? normaliseTrial(readLS(TRIAL_KEY(weekKey))), [trialsByWeek, weekKey])
   const undoStack = undoByWeek[weekKey] || []
 
+  // ---------- work carried in from earlier weeks ----------
+  // Plan the weeks before this one (each with its own trial from localStorage)
+  // so Friday's leftovers start next Monday. Recomputed whenever the week
+  // changes, so a change made in last week's trial shows up on return.
+  const carry = useMemo(() => planWeekChain({
+    orders: enrichedOrders, tracksByOrderId, year, week, compare: comparePriority,
+    productByCode, partsByProduct, stepsByPart, machineByName, doneByOrderStep,
+    opsByMachine, machineOrder, travel: INTER_STEP_TRAVEL_MIN, shifts: shiftMins, holidays,
+    trialFor: (y, w) => readLS(TRIAL_KEY(weekKeyOf({ year: y, week: w }))),
+    includeTarget: false,
+  }).carry, [enrichedOrders, tracksByOrderId, year, week, productByCode, partsByProduct, stepsByPart, machineByName,
+    doneByOrderStep, opsByMachine, machineOrder, shiftMins, holidays])
+  // Last work day of the previous week / first work day of the next week
+  // (where the edge markers jump to across the week boundary).
+  const prevLastDay = useMemo(() => {
+    const pd = weekDaysFor({ ...addWeeks({ year, week }, -1), shifts: shiftMins, holidays })
+    let i = 4
+    while (i > 0 && pd[i].holiday) i--
+    return i
+  }, [year, week, shiftMins, holidays])
+  const nextFirstDay = useMemo(() => {
+    const nd = weekDaysFor({ ...addWeeks({ year, week }, 1), shifts: shiftMins, holidays })
+    let i = 0
+    while (i < 4 && nd[i].holiday) i++
+    return i
+  }, [year, week, shiftMins, holidays])
+
   // ---------- the plan: board → jobs → week (one pure pipeline) ----------
   const planFor = useCallback((st) => planTrial({
     orders: enrichedOrders, tracksByOrderId, year, week, compare: comparePriority, trial: st,
     productByCode, partsByProduct, stepsByPart, machineByName, doneByOrderStep,
-    days, opsByMachine, machineOrder, travel: INTER_STEP_TRAVEL_MIN,
+    days, opsByMachine, machineOrder, travel: INTER_STEP_TRAVEL_MIN, carry,
   }), [enrichedOrders, tracksByOrderId, year, week, productByCode, partsByProduct, stepsByPart, machineByName,
-    doneByOrderStep, days, opsByMachine, machineOrder])
+    doneByOrderStep, days, opsByMachine, machineOrder, carry])
   const { board, jobs, routes, plan } = useMemo(() => planFor(trial), [planFor, trial])
   // `info` is the single source of truth for per-order derived fields
   // (suggested day, ship date, colour, rank) — week and day views both read it.
@@ -234,6 +261,16 @@ export default function PlannerScreen() {
     const f = plan.finish[oid]
     const inf = info.get(oid)
     const so = inf?.shipOffset
+    if (inf?.carried && effDay(oid) == null) {
+      // Started in an earlier week; only its leftovers run this week.
+      if (f == null || f < 0) return { cls: 'warn', text: 'From last week · not running' }
+      if (f >= 5) {
+        if (so != null && so <= 7) return { cls: 'bad', text: 'Late · runs into next week' }
+        return { cls: 'warn', text: 'From last week · runs into next week' }
+      }
+      if (so != null && f >= so) return { cls: 'bad', text: `Late · done ${DAY_SHORT[f]}, ships ${inf.shipDate ? fmtDay(inf.shipDate) : '?'}` }
+      return { cls: 'warn', text: `From last week · done ${DAY_SHORT[f]}` }
+    }
     if (f == null || f < 0) return { cls: '', text: 'Not running' }
     if (f >= 5) {
       if (so != null && so <= 7) return { cls: 'bad', text: 'Late · runs into next week' }
@@ -330,6 +367,17 @@ export default function PlannerScreen() {
   const openDay = useCallback((d, oid = null) => {
     setView('day'); setDayIdx(d); setSelOrder(oid); setSelJob(null)
   }, [])
+
+  // Follow work across the week boundary: open another ISO week's day view
+  // with the job (or order) selected. Job ids are the same in every week.
+  const jumpWeek = useCallback((delta, d, id = null, oid = null) => {
+    setYw((cur) => addWeeks(cur, delta))
+    setView('day')
+    setDayIdx(d)
+    setSelJob(id)
+    setSelOrder(oid ?? (id ? jobs[id]?.order ?? null : null))
+    setConfirmClear(false)
+  }, [jobs])
 
   // ---------- operators dialog ----------
   const openOps = () => setOpsDraft(Object.fromEntries(machineList.map((m) => [m.name, (opsByMachine[m.name] || []).join(', ')])))
@@ -464,13 +512,14 @@ export default function PlannerScreen() {
           {view === 'week' ? (
             <WeekBoard
               {...{ plan, days, weekDates, relevant, unplanned, trial, info, effDay, orderStatus, colorOf,
-                routes, jobs, orderName, productName, dayLabel, onCardPointerDown, openDay, resetPin, moveOrder, machineOrder }}
+                routes, jobs, orderName, productName, dayLabel, onCardPointerDown, openDay, resetPin, moveOrder, machineOrder,
+                carriedOrders: board.carriedOrders, prevWeek: addWeeks(yw, -1).week, nextFirstDay, jumpWeek }}
             />
           ) : (
             <DayBoard
               {...{ plan, days, dayIdx, setDayIdx, weekDates, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators,
                 selOrder, selJob, setSelOrder, setSelJob, jobName, productName, orderStatus, dayLabel, effDay, pickStartDay,
-                toggleDown, setDayOp, setJobOp, placeJob, nudge, setView }}
+                toggleDown, setDayOp, setJobOp, placeJob, nudge, setView, prevLastDay, nextFirstDay, jumpWeek }}
             />
           )}
 
@@ -518,8 +567,15 @@ export default function PlannerScreen() {
 function WeekBoard({
   plan, days, weekDates, relevant, unplanned, trial, info, effDay, orderStatus, colorOf,
   routes, jobs, orderName, productName, onCardPointerDown, openDay, resetPin, moveOrder, machineOrder,
+  carriedOrders = [], prevWeek, nextFirstDay, jumpWeek,
 }) {
   const byDay = [[], [], [], [], []]
+  const cin = plan.carryIn || []
+  const finishTxt = (oid) => {
+    const f = plan.finish[oid]
+    if (f == null || f < 0) return 'not running this week'
+    return f >= 5 ? 'runs into next week' : `done ${DAY_SHORT[f]}`
+  }
   for (const o of relevant) {
     const d = effDay(o.id)
     if (d != null && byDay[d]) byDay[d].push(o)
@@ -575,7 +631,25 @@ function WeekBoard({
     <>
       <p className="pl-hint">Each order sits on the day it starts. The app suggests a day from the factory schedule; drag a card to another day to plan it yourself. Click a day to see every machine, operator and part for that day.</p>
       <div className="pl-scroll-x">
-        <div className="pl-week">
+        <div className={`pl-week${carriedOrders.length ? ' has-prev' : ''}`}>
+          {carriedOrders.length > 0 && (
+            <section className="pl-daycol prevweek" aria-label="Work carried in from last week">
+              <div className="pl-dayhead static">
+                <div className="t"><b>From last week</b>{prevWeek != null && <span className="d num">Wk {prevWeek}</span>}</div>
+                <div className="meta"><span>{cin.length} job{cin.length === 1 ? '' : 's'} carried in</span></div>
+              </div>
+              {carriedOrders.map((oid) => {
+                const n = cin.filter((id) => jobs[id]?.order === oid).length
+                return (
+                  <button type="button" key={oid} className="pl-item link" style={{ '--c': colorOf(oid) }}
+                    onClick={() => openDay(0, oid)} title={`Open Monday with ${orderName(oid)} selected`}>
+                    <span className="p">{orderName(oid)}</span>
+                    <span className="s num">{n} job{n === 1 ? '' : 's'} · {finishTxt(oid)}</span>
+                  </button>
+                )
+              })}
+            </section>
+          )}
           {weekDates.map((dt, d) => {
             const r = plan.days[d]
             const peak = dayPeak(r)
@@ -595,6 +669,9 @@ function WeekBoard({
                     <span>{days[d].holiday ? '' : `Busiest machine ${pctTxt(peak)}`}</span>
                     <span>{r.carry.length ? `${r.carry.length} jobs move on` : ''}</span>
                   </div>
+                  {d === 0 && cin.length > 0 && (
+                    <div className="meta num"><span className="carried">{cin.length} job{cin.length === 1 ? '' : 's'} carried in</span></div>
+                  )}
                   {downs.map((m) => <span key={m} className="pl-chip bad">{m} down</span>)}
                   <span className="open">Open day →</span>
                 </div>
@@ -608,9 +685,16 @@ function WeekBoard({
               <div className="t"><b>Next week</b></div>
               <div className="meta"><span>{nw.length ? `${nw.length} jobs spill over` : 'Nothing spills over'}</span></div>
             </div>
-            {nwOrders.map((oid) => (
-              <div key={oid} className="pl-item">{orderName(oid)} · {nw.filter((id) => jobs[id]?.order === oid).length} jobs</div>
-            ))}
+            {nwOrders.map((oid) => {
+              const mine = nw.filter((id) => jobs[id]?.order === oid)
+              return (
+                <button type="button" key={oid} className="pl-item link" style={{ '--c': colorOf(oid) }}
+                  onClick={() => jumpWeek(1, nextFirstDay ?? 0, mine[0], oid)} title="Open next week with this order selected">
+                  <span className="p">{orderName(oid)}</span>
+                  <span className="s num">{mine.length} job{mine.length === 1 ? '' : 's'}</span>
+                </button>
+              )
+            })}
           </section>
         </div>
       </div>
@@ -643,10 +727,14 @@ function WeekBoard({
 function DayBoard({
   plan, days, dayIdx, setDayIdx, weekDates, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators,
   selOrder, selJob, setSelOrder, setSelJob, jobName, productName, orderStatus, dayLabel, effDay, pickStartDay,
-  toggleDown, setDayOp, setJobOp, placeJob, nudge, setView,
+  toggleDown, setDayOp, setJobOp, placeJob, nudge, setView, prevLastDay = 4, nextFirstDay = 0, jumpWeek,
 }) {
   const d = dayIdx
   const r = plan.days[d]
+  // Names for the neighbouring day — across the week boundary on Mon / Fri.
+  const prevShort = d > 0 ? DAY_SHORT[d - 1] : DAY_SHORT[prevLastDay]
+  const nextShort = d < 4 ? DAY_SHORT[d + 1] : DAY_SHORT[nextFirstDay]
+  const prevName = d > 0 ? DAY_SHORT[d - 1] : `last week (${DAY_SHORT[prevLastDay]})`
   const ganttRef = useRef(null)
   const flowRef = useRef(null)
   const flowArgs = useRef(null)
@@ -694,7 +782,7 @@ function DayBoard({
   )
   const panelProps = {
     r, d, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators, selOrder, selJob, setSelOrder, setSelJob,
-    jobName, productName, orderStatus, dayLabel, effDay, pickStartDay, setJobOp, placeJob, nudge, weekDates,
+    jobName, productName, orderStatus, dayLabel, effDay, pickStartDay, setJobOp, placeJob, nudge, weekDates, prevName,
   }
 
   if (days[d].holiday) {
@@ -850,7 +938,7 @@ function DayBoard({
         dim ? 'dim' : '', selJob === id ? 'sel' : ''].filter(Boolean).join(' ')
       const o = orderById.get(j.order)
       const title = `${jobName(id)} · ${o?.kwitasie_nr || ''}\n${p.segs.map((s) => `${hhmm(s[0])}–${hhmm(s[1])}`).join(' + ')} · ${pcs} · ${operatorFor(trial, opsByMachine, d, id, m) || 'No operator'}`
-        + (carriedIn ? `\nFrom ${d > 0 ? DAY_SHORT[d - 1] : 'earlier'} · ${fmtDur(full)} was left` : '')
+        + (carriedIn ? `\nFrom ${prevName} · ${fmtDur(full)} was left` : '')
         + (p.partial ? `\nThe rest continues ${dayLabel(d + 1)}` : '')
         + (r.moved.has(id) ? `\nMoved here: ${machineOf(trial, j)} is down` : '')
       return p.segs.map((s, i) => (
@@ -877,7 +965,7 @@ function DayBoard({
     const edge = (ids, dir) => {
       if (!ids.length) return null
       const target = dir === 'in' ? d - 1 : d + 1
-      const label = dir === 'in' ? (d > 0 ? DAY_SHORT[d - 1] : 'before') : (d < 4 ? DAY_SHORT[d + 1] : 'next wk')
+      const label = dir === 'in' ? prevShort : nextShort
       const mine = selOrder ? ids.filter((id) => jobs[id]?.order === selOrder) : ids
       const pick = (selJob && ids.includes(selJob) ? selJob : mine[0]) || ids[0]
       const lines = ids.map((id) => {
@@ -885,9 +973,15 @@ function DayBoard({
           : (r.placed[id]?.partial ? `rest ${fmtDur(r.remOut.get(id))}` : 'not started')
         return `• ${jobName(id)} — ${how}`
       })
-      const title = `${dir === 'in' ? `From ${dayLabel(target)}` : `Continues ${target <= 4 ? dayLabel(target) : 'next week'}`} (${ids.length}):\n${lines.join('\n')}`
+      const where = dir === 'in'
+        ? `From ${target >= 0 ? dayLabel(target) : `last week (${prevShort})`}`
+        : `Continues ${target <= 4 ? dayLabel(target) : `next week (${nextShort})`}`
+      const title = `${where} (${ids.length}):\n${lines.join('\n')}`
       const go = () => {
-        if (target >= 0 && target <= 4) setDayIdx(target)
+        // Across the week boundary: open the other ISO week with the job selected.
+        if (target < 0) { jumpWeek?.(-1, prevLastDay, pick); return }
+        if (target > 4) { jumpWeek?.(1, nextFirstDay, pick); return }
+        setDayIdx(target)
         setSelJob(pick)
         setSelOrder(jobs[pick]?.order ?? null)
       }
@@ -924,9 +1018,9 @@ function DayBoard({
           <div className="pl-gantt" ref={ganttRef}>
             <div className="pl-timeh">
               <div className="pl-rowhead" style={{ color: 'var(--pl-ink-3)', fontSize: 11 }}>Machine · operator</div>
-              <div className="pl-edgecell in pl-edgehead">{d > 0 ? `← ${DAY_SHORT[d - 1]}` : ''}</div>
+              <div className="pl-edgecell in pl-edgehead" title={d > 0 ? '' : 'Last week'}>← {prevShort}</div>
               <div className="pl-track">{bands}{ticks}</div>
-              <div className="pl-edgecell out pl-edgehead">{d < 4 ? `${DAY_SHORT[d + 1]} →` : 'next wk →'}</div>
+              <div className="pl-edgecell out pl-edgehead" title={d < 4 ? '' : 'Next week'}>{nextShort} →</div>
             </div>
             {rows}
             <svg className="pl-flow" ref={flowRef} aria-hidden="true" />
@@ -993,11 +1087,12 @@ function DayPicker({ oid, cur, sug, onPick }) {
 
 function Panel({
   r, d, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators, selOrder, selJob, setSelOrder, setSelJob,
-  jobName, productName, orderStatus, dayLabel, effDay, pickStartDay, setJobOp, placeJob, nudge, weekDates,
+  jobName, productName, orderStatus, dayLabel, effDay, pickStartDay, setJobOp, placeJob, nudge, weekDates, prevName,
 }) {
   const flowProps = { routes, jobs, trial, colorOf, setSelJob, setSelOrder }
   const clear = <button type="button" className="pl-linkbtn" onClick={() => { setSelJob(null); setSelOrder(null) }}>Clear selection</button>
-  const prevName = d > 0 ? DAY_SHORT[d - 1] : 'earlier'
+  // An order that started in an earlier week has no start day this week.
+  const fromEarlier = (oid) => !!info.get(oid)?.carried && effDay(oid) == null
 
   if (selJob && jobs[selJob]) {
     const id = selJob
@@ -1067,7 +1162,9 @@ function Panel({
           <button type="button" className="pl-btn" disabled={!p} onClick={() => nudge(-1)}>Run earlier</button>
           <button type="button" className="pl-btn" disabled={!p} onClick={() => nudge(1)}>Run later</button>
         </div>
-        <DayPicker oid={j.order} cur={effDay(j.order)} sug={inf?.suggested ?? null} onPick={pickStartDay} />
+        {fromEarlier(j.order)
+          ? <div className="sub">This order started in an earlier week; its leftovers run first thing this week.</div>
+          : <DayPicker oid={j.order} cur={effDay(j.order)} sug={inf?.suggested ?? null} onPick={pickStartDay} />}
         <div><div className="lbl">This order through the factory</div><FlowMap oid={j.order} r={r} curJob={id} {...flowProps} /></div>
         {clear}
       </>
@@ -1085,7 +1182,9 @@ function Panel({
           {inf?.shipDate ? <span className="pl-chip num">Ships {fmtDay(inf.shipDate)}</span> : <span className="pl-chip">No ship date</span>}
           <span className={`pl-chip ${st.cls}`}>{st.text}</span>
         </div>
-        <DayPicker oid={selOrder} cur={effDay(selOrder)} sug={inf?.suggested ?? null} onPick={pickStartDay} />
+        {fromEarlier(selOrder)
+          ? <div className="sub">Started in an earlier week; its leftovers run first thing this week.</div>
+          : <DayPicker oid={selOrder} cur={effDay(selOrder)} sug={inf?.suggested ?? null} onPick={pickStartDay} />}
         <div><div className="lbl">Parts and machine steps</div><FlowMap oid={selOrder} r={r} curJob={null} {...flowProps} /></div>
         {clear}
       </>
@@ -1264,8 +1363,14 @@ html, body { margin:0; padding:0; min-height: 100vh; font-family: 'Inter', -appl
 .pl-chip.pin { background: color-mix(in srgb, var(--pl-accent) 18%, transparent); color: var(--pl-accent-ink); }
 .pl-linkbtn { border: 0; background: none; padding: 0; color: var(--pl-accent-ink); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; justify-self: start; }
 .pl-ghost { border: 1.5px dashed var(--pl-line-2); border-radius: 12px; padding: 6px 9px; font-size: 11.5px; color: var(--pl-ink-3); }
-.pl-daycol.nextweek { background: transparent; border: 1.5px dashed var(--pl-line-2); }
+.pl-daycol.nextweek, .pl-daycol.prevweek { background: transparent; border: 1.5px dashed var(--pl-line-2); }
+.pl-week.has-prev { grid-template-columns: minmax(150px, .6fr) repeat(5, minmax(200px, 1fr)) minmax(150px, .6fr); min-width: 1310px; }
+.pl-dayhead .meta .carried { color: var(--pl-accent-ink); font-weight: 600; }
 .pl-item { font-size: 12px; color: var(--pl-ink-2); padding: 6px 8px; border-radius: 10px; background: var(--pl-surface); border: 1px solid var(--pl-line); }
+.pl-item.link { --c: var(--pl-ink-3); font: inherit; font-size: 12px; text-align: left; cursor: pointer; display: grid; gap: 2px; border-left: 4px solid var(--c); }
+.pl-item.link:hover { border-color: var(--pl-line-2); border-left-color: var(--c); background: color-mix(in srgb, var(--c) 6%, var(--pl-surface)); }
+.pl-item.link .p { color: var(--pl-ink); font-weight: 600; }
+.pl-item.link .s { color: var(--pl-ink-3); font-size: 11.5px; }
 .pl-drag-ghost { position: fixed; z-index: 500; pointer-events: none; transform: rotate(1.5deg); box-shadow: 0 14px 34px rgba(0,0,0,.22); margin: 0; }
 .pl-tray { margin-top: 14px; background: var(--pl-surface); border: 2px solid var(--pl-line); border-radius: 16px; padding: 12px; box-shadow: var(--pl-shadow); }
 .pl-tray-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
