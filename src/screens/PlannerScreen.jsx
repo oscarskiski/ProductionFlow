@@ -5,7 +5,7 @@ import { useAppData } from '../store/AppDataContext'
 import { SHIFTS, timeToMin, comparePriority, INTER_STEP_TRAVEL_MIN } from '../lib/scheduleEngine'
 import {
   planTrial, planWeekChain, weekDaysFor, doneByOrderStepFrom, shiftToMinutes, normaliseTrial, machineOf, isDown, operatorFor,
-  spillCount, dayPeak, effDayOf, isoYearWeek, addWeeks, EMPTY_TRIAL,
+  spillCount, dayPeak, effDayOf, isoYearWeek, addWeeks, EMPTY_TRIAL, overtimeFor, OVERTIME_CHOICES,
 } from '../lib/plannerEngine'
 import {
   CalendarRange, ChevronLeft, ChevronRight, Undo2, Users, FlaskConical, RotateCcw, X,
@@ -50,6 +50,12 @@ const fmtDur = (m) => (m >= 60 ? `${Math.floor(m / 60)} h ${Math.round(m % 60)} 
 const loadClass = (p) => (p > 1 ? 'bad' : p > 0.85 ? 'warn' : '')
 const pctTxt = (p) => `${(p * 100).toFixed(0)}%`
 const weekKeyOf = ({ year, week }) => `${year}-W${String(week).padStart(2, '0')}`
+// Overtime as a compact label: 0 → '', 30 → '+30m', 60 → '+1h', 90 → '+1.5h'.
+const otTxt = (m) => (!m ? '' : m < 60 ? `+${m}m` : `+${+(m / 60).toFixed(1)}h`)
+const otLong = (m) => (!m ? 'none' : m < 60 ? `+${m} min` : `+${+(m / 60).toFixed(1)} h`)
+const hrs = (m) => `${+(m / 60).toFixed(1)} h`
+// Minutes of a placed job that fall after the normal shift end (overtime work).
+const otWorked = (p, normalEnd) => p.segs.reduce((s, [a, b]) => s + Math.max(0, b - Math.max(a, normalEnd)), 0)
 const shortMachine = (name) => String(name).replace(/ (Semi Auto|Manual|M-Rise|CSM|E-Turn 40|1400)$/, '')
 
 function defaultOperators(machines) {
@@ -335,6 +341,54 @@ export default function PlannerScreen() {
       down ? `${m} is down on ${DAY_SHORT[dayIdx]}. Its work moved where it could.` : `${m} is back in action.`)
   }, [dayIdx, trial, commit])
 
+  // ---- leftovers that wait for a later day
+  // Last week's leftovers of an order start on day `d` (default Monday).
+  const carryDayOf = useCallback((oid) => {
+    const p = trial.carryPins?.[oid]
+    return p != null ? p : 0
+  }, [trial])
+  const moveCarry = useCallback((oid, d) => {
+    if (d === 'tray' || d == null || carryDayOf(oid) === d) return
+    commit((s) => { if (d === 0) delete s.carryPins[oid]; else s.carryPins[oid] = d },
+      d === 0 ? `${orderName(oid)}: leftover work from last week starts Monday again.`
+        : `${orderName(oid)}: leftover work from last week waits and starts ${DAY_SHORT[d]}.`)
+  }, [carryDayOf, commit, orderName])
+  // Leftovers carried out of day `from` wait until `until` (from + 1 = no hold).
+  const setHold = useCallback((oid, from, until) => {
+    const cur = trial.holdCarry?.[oid]?.[from]
+    const off = until == null || until <= from + 1
+    if ((off && cur == null) || cur === until) return
+    commit((s) => {
+      const h = { ...(s.holdCarry[oid] || {}) }
+      if (off) delete h[from]; else h[from] = until
+      if (Object.keys(h).length) s.holdCarry[oid] = h; else delete s.holdCarry[oid]
+    }, off ? `${orderName(oid)}: leftovers continue ${DAY_SHORT[from + 1] || 'next day'} again.`
+      : `${orderName(oid)}: leftovers from ${DAY_SHORT[from]} held until ${DAY_SHORT[until]}.`)
+  }, [trial, commit, orderName])
+
+  // ---- overtime (minutes after the normal shift end)
+  const setOvertime = useCallback((m, min) => {
+    const d = dayIdx
+    const was = overtimeFor(trial, d, m)
+    if (was === min) return
+    const dayDef = Math.max(0, Number(trial.overtimeDay[d]) || 0)
+    commit((s) => { if (min === dayDef) delete s.overtime[`${d}:${m}`]; else s.overtime[`${d}:${m}`] = min },
+      min ? `${m}: ${otLong(min)} overtime on ${DAY_SHORT[d]} (${min - was >= 0 ? '+' : '−'}${fmtDur(Math.abs(min - was))} capacity).`
+        : `${m}: no overtime on ${DAY_SHORT[d]}${was ? ` (−${fmtDur(was)} capacity)` : ''}.`)
+  }, [dayIdx, trial, commit])
+  const setOvertimeDay = useCallback((min) => {
+    const d = dayIdx
+    const r = plan.days[d]
+    const ms = r?.mids || []
+    const gain = ms.reduce((s, m) => {
+      const own = Object.prototype.hasOwnProperty.call(trial.overtime, `${d}:${m}`)
+      return own || isDown(trial, d, m) ? s : s + (min - overtimeFor(trial, d, m))
+    }, 0)
+    commit((s) => { if (min) s.overtimeDay[d] = min; else delete s.overtimeDay[d] },
+      `${min ? `${otLong(min)} overtime for all machines` : 'No overtime'} on ${DAY_SHORT[d]}`
+      + (gain ? ` (${gain > 0 ? '+' : '−'}${hrs(Math.abs(gain))} capacity on ${ms.length} machines).` : '.'))
+  }, [dayIdx, plan, trial, commit])
+
   const setDayOp = useCallback((m, name) => {
     commit((s) => { s.dayOps[`${dayIdx}:${m}`] = name }, `${name} runs ${m} on ${DAY_SHORT[dayIdx]}.`)
   }, [dayIdx, commit])
@@ -393,10 +447,12 @@ export default function PlannerScreen() {
   // ---------- card drag (mouse, pen, touch) ----------
   const actionsRef = useRef({})
   useEffect(() => {
-    actionsRef.current = { moveOrder, openDay, effDay }
-  }, [moveOrder, openDay, effDay])
+    actionsRef.current = { moveOrder, openDay, effDay, moveCarry, carryDayOf }
+  }, [moveOrder, openDay, effDay, moveCarry, carryDayOf])
 
-  const onCardPointerDown = (e, oid) => {
+  // kind 'order' moves the order's start day; kind 'carry' moves the day its
+  // leftovers from last week start (dropping on the tray does nothing then).
+  const onCardPointerDown = (e, oid, kind = 'order') => {
     if (e.button !== 0 || e.target.closest('button, select, input')) return
     const el = e.currentTarget
     const drag = { x0: e.clientX, y0: e.clientY, moved: false, target: null }
@@ -414,7 +470,8 @@ export default function PlannerScreen() {
         el.classList.add('src')
       }
       drag.ghost.style.transform = `translate(${dx}px, ${dy}px) rotate(1.5deg)`
-      const col = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('[data-pl-drop]')
+      let col = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('[data-pl-drop]')
+      if (kind === 'carry' && col?.dataset.plDrop === 'tray') col = null
       document.querySelectorAll('.pl-drop-on').forEach((c) => c !== col && c.classList.remove('pl-drop-on'))
       col?.classList.add('pl-drop-on')
       drag.target = col ? col.dataset.plDrop : null
@@ -429,11 +486,12 @@ export default function PlannerScreen() {
       const A = actionsRef.current
       if (ev.type === 'pointercancel') return
       if (!drag.moved) {
-        const d = A.effDay(oid)
+        const d = kind === 'carry' ? A.carryDayOf(oid) : A.effDay(oid)
         if (d != null) A.openDay(d, oid)
         return
       }
       if (drag.target == null) return
+      if (kind === 'carry') { if (drag.target !== 'tray') A.moveCarry(oid, Number(drag.target)); return }
       A.moveOrder(oid, drag.target === 'tray' ? 'tray' : Number(drag.target))
     }
     window.addEventListener('pointermove', move)
@@ -449,7 +507,8 @@ export default function PlannerScreen() {
   const weekRangeLabel = `Week ${week} · ${fmtDay(weekDates[0])} – ${fmtDay(weekDates[4])} ${weekDates[4].getFullYear()}`
   const isThisWeek = weekKey === weekKeyOf(isoYearWeek(today))
   const changedCount = Object.keys(trial.pins).length + Object.keys(trial.assign).length + Object.keys(trial.down).length +
-    Object.values(trial.queues).reduce((s, q) => s + Object.keys(q || {}).length, 0) + Object.keys(trial.dayOps).length + Object.keys(trial.jobOps).length
+    Object.values(trial.queues).reduce((s, q) => s + Object.keys(q || {}).length, 0) + Object.keys(trial.dayOps).length + Object.keys(trial.jobOps).length +
+    Object.keys(trial.carryPins).length + Object.keys(trial.holdCarry).length + Object.keys(trial.overtime).length + Object.keys(trial.overtimeDay).length
 
   return (
     <>
@@ -513,13 +572,14 @@ export default function PlannerScreen() {
             <WeekBoard
               {...{ plan, days, weekDates, relevant, unplanned, trial, info, effDay, orderStatus, colorOf,
                 routes, jobs, orderName, productName, dayLabel, onCardPointerDown, openDay, resetPin, moveOrder, machineOrder,
-                carriedOrders: board.carriedOrders, prevWeek: addWeeks(yw, -1).week, nextFirstDay, jumpWeek }}
+                carriedOrders: board.carriedOrders, prevWeek: addWeeks(yw, -1).week, nextFirstDay, jumpWeek, carryDayOf, moveCarry }}
             />
           ) : (
             <DayBoard
               {...{ plan, days, dayIdx, setDayIdx, weekDates, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators,
                 selOrder, selJob, setSelOrder, setSelJob, jobName, productName, orderStatus, dayLabel, effDay, pickStartDay,
-                toggleDown, setDayOp, setJobOp, placeJob, nudge, setView, prevLastDay, nextFirstDay, jumpWeek }}
+                toggleDown, setDayOp, setJobOp, placeJob, nudge, setView, prevLastDay, nextFirstDay, jumpWeek,
+                carryDayOf, moveCarry, setHold, setOvertime, setOvertimeDay }}
             />
           )}
 
@@ -567,7 +627,7 @@ export default function PlannerScreen() {
 function WeekBoard({
   plan, days, weekDates, relevant, unplanned, trial, info, effDay, orderStatus, colorOf,
   routes, jobs, orderName, productName, onCardPointerDown, openDay, resetPin, moveOrder, machineOrder,
-  carriedOrders = [], prevWeek, nextFirstDay, jumpWeek,
+  carriedOrders = [], prevWeek, nextFirstDay, jumpWeek, carryDayOf, moveCarry,
 }) {
   const byDay = [[], [], [], [], []]
   const cin = plan.carryIn || []
@@ -598,6 +658,38 @@ function WeekBoard({
       const d = effDay(oid)
       if (d != null) openDay(d, oid)
     }
+  }
+
+  // Last week's leftovers of an order: a dashed card that can be dragged onto
+  // a day (that's when they start, still first thing that morning).
+  const onCarryKey = (e, oid) => {
+    if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault()
+      const d = carryDayOf(oid) + (e.key === 'ArrowLeft' ? -1 : 1)
+      if (d >= 0 && d <= 4) moveCarry(oid, d)
+    } else if (e.key === 'Enter') openDay(carryDayOf(oid), oid)
+  }
+  const carryCard = (oid, where) => {
+    const n = cin.filter((id) => jobs[id]?.order === oid).length
+    const cd = carryDayOf(oid)
+    const st = orderStatus(oid)
+    return (
+      <div key={`c-${where}-${oid}`} className={`pl-card carry${where === 'day' ? ' here' : ''}`} tabIndex={0} style={{ '--c': colorOf(oid) }}
+        aria-label={`${orderName(oid)}, leftover work from last week, starts ${DAY_SHORT[cd]}. Drag to another day.`}
+        title="Drag onto a day to start this leftover work that day"
+        onPointerDown={(e) => onCardPointerDown(e, oid, 'carry')} onKeyDown={(e) => onCarryKey(e, oid)}>
+        <div className="p"><span>{orderName(oid)}</span></div>
+        <div className="c num">{n} job{n === 1 ? '' : 's'} · {finishTxt(oid)}</div>
+        <div className="row">
+          {where === 'day'
+            ? <span className="pl-chip pin">From last week · moved to {DAY_SHORT[cd]}</span>
+            : cd > 0 ? <span className="pl-chip pin">Held until {DAY_SHORT[cd]}</span>
+              : <span className="pl-chip">Starts Mon</span>}
+          {where !== 'day' && st.cls === 'bad' && <span className="pl-chip bad">{st.text}</span>}
+          {cd > 0 && <button type="button" className="pl-linkbtn" onClick={() => moveCarry(oid, 0)}>Reset</button>}
+        </div>
+      </div>
+    )
   }
 
   const card = (o) => {
@@ -637,17 +729,9 @@ function WeekBoard({
               <div className="pl-dayhead static">
                 <div className="t"><b>From last week</b>{prevWeek != null && <span className="d num">Wk {prevWeek}</span>}</div>
                 <div className="meta"><span>{cin.length} job{cin.length === 1 ? '' : 's'} carried in</span></div>
+                <div className="meta"><span>Drag a card onto a day to start it later</span></div>
               </div>
-              {carriedOrders.map((oid) => {
-                const n = cin.filter((id) => jobs[id]?.order === oid).length
-                return (
-                  <button type="button" key={oid} className="pl-item link" style={{ '--c': colorOf(oid) }}
-                    onClick={() => openDay(0, oid)} title={`Open Monday with ${orderName(oid)} selected`}>
-                    <span className="p">{orderName(oid)}</span>
-                    <span className="s num">{n} job{n === 1 ? '' : 's'} · {finishTxt(oid)}</span>
-                  </button>
-                )
-              })}
+              {carriedOrders.map((oid) => carryCard(oid, 'col'))}
             </section>
           )}
           {weekDates.map((dt, d) => {
@@ -656,6 +740,12 @@ function WeekBoard({
             const ghosts = relevant.filter((o) => trial.pins[o.id] != null && trial.pins[o.id] !== d && info.get(o.id)?.suggested === d)
             const downs = Object.keys(trial.down).filter((k) => k.startsWith(`${d}:`)).map((k) => k.slice(String(d).length + 1))
             downs.sort((a, b) => machineOrder.indexOf(a) - machineOrder.indexOf(b))
+            // Last week's leftovers that start today (Monday, or the day they were moved to).
+            const cinHere = cin.filter((id) => r.carriedIn?.has(id) && (d === 0 || r.releasedFrom?.[id] === -1)).length
+            const movedHere = d > 0 ? carriedOrders.filter((oid) => carryDayOf(oid) === d) : []
+            const otMs = (r.mids || []).filter((m) => r.ot?.[m] > 0)
+            const otMin = otMs.reduce((s, m) => s + r.ot[m], 0)
+            const nHeld = Object.keys(r.holdOut || {}).length
             return (
               <section key={d} className={`pl-daycol ${days[d].holiday ? 'holiday' : ''}`} data-pl-drop={d}>
                 <div className="pl-dayhead" role="button" tabIndex={0} onClick={() => openDay(d)} onKeyDown={(e) => e.key === 'Enter' && openDay(d)} title={`Open ${DAY_SHORT[d]} on the day board`}>
@@ -667,14 +757,20 @@ function WeekBoard({
                   )}
                   <div className="meta num">
                     <span>{days[d].holiday ? '' : `Busiest machine ${pctTxt(peak)}`}</span>
-                    <span>{r.carry.length ? `${r.carry.length} jobs move on` : ''}</span>
+                    <span>{r.carry.length ? `${r.carry.length} jobs move on${nHeld ? ` (${nHeld} held)` : ''}` : ''}</span>
                   </div>
-                  {d === 0 && cin.length > 0 && (
-                    <div className="meta num"><span className="carried">{cin.length} job{cin.length === 1 ? '' : 's'} carried in</span></div>
+                  {cinHere > 0 && (
+                    <div className="meta num"><span className="carried">{cinHere} job{cinHere === 1 ? '' : 's'} from last week</span></div>
+                  )}
+                  {otMs.length > 0 && (
+                    <span className="pl-chip ot num" title={otMs.map((m) => `${m} ${otLong(r.ot[m])}`).join('\n')}>
+                      Overtime: {otMs.length} machine{otMs.length === 1 ? '' : 's'} · {hrs(otMin)}
+                    </span>
                   )}
                   {downs.map((m) => <span key={m} className="pl-chip bad">{m} down</span>)}
                   <span className="open">Open day →</span>
                 </div>
+                {movedHere.map((oid) => carryCard(oid, 'day'))}
                 {byDay[d].map(card)}
                 {ghosts.map((o) => <div key={`g-${o.id}`} className="pl-ghost">Suggested here: {orderName(o.id)}</div>)}
               </section>
@@ -728,9 +824,11 @@ function DayBoard({
   plan, days, dayIdx, setDayIdx, weekDates, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators,
   selOrder, selJob, setSelOrder, setSelJob, jobName, productName, orderStatus, dayLabel, effDay, pickStartDay,
   toggleDown, setDayOp, setJobOp, placeJob, nudge, setView, prevLastDay = 4, nextFirstDay = 0, jumpWeek,
+  carryDayOf, moveCarry, setHold, setOvertime, setOvertimeDay,
 }) {
   const d = dayIdx
   const r = plan.days[d]
+  const cinSet = new Set(plan.carryIn || [])
   // Names for the neighbouring day — across the week boundary on Mon / Fri.
   const prevShort = d > 0 ? DAY_SHORT[d - 1] : DAY_SHORT[prevLastDay]
   const nextShort = d < 4 ? DAY_SHORT[d + 1] : DAY_SHORT[nextFirstDay]
@@ -788,11 +886,20 @@ function DayBoard({
         title="First day of next week — where Friday's leftovers continue">
         <b>{DAY_SHORT[nextFirstDay]} ›</b><span className="pl-muted small">next week</span>
       </button>
+      {!days[d].holiday && (
+        <label className={`pl-otall${Number(trial.overtimeDay[d]) > 0 ? ' on' : ''}`} title="Extra time after the normal shift end, for every machine (a machine's own choice in its row wins)">
+          <span>Overtime for all machines</span>
+          <select value={Number(trial.overtimeDay[d]) || 0} onChange={(e) => setOvertimeDay(Number(e.target.value))} aria-label={`Overtime for all machines on ${DAY_SHORT[d]}`}>
+            {OVERTIME_CHOICES.map((m) => <option key={m} value={m}>{m ? otLong(m) : 'None'}</option>)}
+          </select>
+        </label>
+      )}
     </div>
   )
   const panelProps = {
-    r, d, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators, selOrder, selJob, setSelOrder, setSelJob,
+    r, d, plan, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators, selOrder, selJob, setSelOrder, setSelJob,
     jobName, productName, orderStatus, dayLabel, effDay, pickStartDay, setJobOp, placeJob, nudge, weekDates, prevName,
+    cinSet, carryDayOf, moveCarry, setHold, setDayIdx,
   }
 
   if (days[d].holiday) {
@@ -810,13 +917,19 @@ function DayBoard({
     return (
       <>
         {bar}
-        <p className="pl-hint">Nothing is planned on {DAY_SHORT[d]}. Drag an order onto this day in the week view.</p>
+        <div className="pl-daywrap">
+          <p className="pl-hint">Nothing runs on {DAY_SHORT[d]}. Drag an order onto this day in the week view.</p>
+          <aside className="pl-panel"><Panel {...panelProps} /></aside>
+        </div>
       </>
     )
   }
 
+  // The timeline runs from the shift start to the latest overtime end today,
+  // so the whole day (overtime included) fits the width.
   const sh = r.sh
-  const span = sh.end - sh.start
+  const dayEnd = Math.max(sh.end, ...r.mids.map((m) => r.ends?.[m] ?? sh.end))
+  const span = dayEnd - sh.start
   const pct = (min) => ((min - sh.start) / span * 100).toFixed(3)
   const wPct = (a, b) => ((b - a) / span * 100).toFixed(3)
   const conflictIds = new Set(r.conflicts.flatMap((c) => [c.a, c.b]))
@@ -828,13 +941,30 @@ function DayBoard({
   ))
   const vlines = []
   const ticks = []
-  for (let t = Math.ceil(sh.start / 60) * 60; t <= sh.end; t += 60) {
+  for (let t = Math.ceil(sh.start / 60) * 60; t <= dayEnd; t += 60) {
     vlines.push(<div key={`v${t}`} className="pl-vline" style={{ left: `${pct(t)}%` }} />)
     ticks.push(<span key={`t${t}`} className="pl-tick num" style={{ left: `${pct(t)}%` }}>{hhmm(t)}</span>)
   }
   for (const b of sh.breaks) {
     if (b[1] - b[0] >= 25) ticks.push(<span key={`br${b[0]}`} className="pl-tick br" style={{ left: `${pct((b[0] + b[1]) / 2)}%` }}>{b[2]}</span>)
   }
+  // Overtime area after the normal shift end: amber on a row with overtime
+  // (up to its own end), a light hatch for the rest.
+  const otZone = (m) => {
+    if (dayEnd <= sh.end) return null
+    const end = r.ends?.[m] ?? sh.end
+    return (
+      <>
+        {end > sh.end && <div className="pl-otband" style={{ left: `${pct(sh.end)}%`, width: `${wPct(sh.end, end)}%` }} title={`Overtime ${hhmm(sh.end)}–${hhmm(end)}`} />}
+        {end < dayEnd && <div className="pl-otband off" style={{ left: `${pct(end)}%`, width: `${wPct(end, dayEnd)}%` }} title="No overtime on this machine" />}
+      </>
+    )
+  }
+  if (dayEnd > sh.end) {
+    ticks.push(<div key="otz" className="pl-otband head" style={{ left: `${pct(sh.end)}%`, width: `${wPct(sh.end, dayEnd)}%` }} />)
+    ticks.push(<span key="otl" className="pl-tick br ot" style={{ left: `${pct((sh.end + dayEnd) / 2)}%` }}>Overtime</span>)
+  }
+  const holdDay = (id) => r.holdOut?.[id]
 
   // ---- job drag: along the row = earlier / later; onto an allowed
   // alternative machine's row = other machine. All pieces move together.
@@ -919,6 +1049,7 @@ function DayBoard({
   const rows = r.mids.map((m) => {
     const u = r.util[m] || 0
     const down = isDown(trial, d, m)
+    const otM = r.ot?.[m] || 0
     const ops = opsByMachine[m] || []
     const op = trial.dayOps[`${d}:${m}`] || ops[0] || ''
     let opCtl
@@ -941,15 +1072,19 @@ function DayBoard({
       const n = p.segs.length
       const full = r.remIn.has(id) ? r.remIn.get(id) : j.dur
       const pcs = p.worked < j.dur - 0.01 ? `≈${Math.round(j.units * p.worked / j.dur)} of ${j.units} pcs` : `${j.units} pcs`
-      const tail = p.partial ? ` · continues ${nextName}` : ''
+      const hd = holdDay(id)
+      const tail = p.partial ? (hd != null ? ` · held until ${DAY_SHORT[hd]}` : ` · continues ${nextName}`) : ''
       const carriedIn = r.carriedIn.has(id)
+      const relFrom = r.releasedFrom?.[id]
+      const fromTxt = relFrom == null ? `From ${prevName}` : relFrom < 0 ? 'From last week (held until today)' : `From ${DAY_SHORT[relFrom]} (held until today)`
       const dim = selOrder && j.order !== selOrder
       const cls = ['pl-job', carriedIn ? 'carried' : '', conflictIds.has(id) ? 'conflict' : '', r.moved.has(id) ? 'auto' : '',
         dim ? 'dim' : '', selJob === id ? 'sel' : ''].filter(Boolean).join(' ')
       const o = orderById.get(j.order)
       const title = `${jobName(id)} · ${o?.kwitasie_nr || ''}\n${p.segs.map((s) => `${hhmm(s[0])}–${hhmm(s[1])}`).join(' + ')} · ${pcs} · ${operatorFor(trial, opsByMachine, d, id, m) || 'No operator'}`
-        + (carriedIn ? `\nFrom ${prevName} · ${fmtDur(full)} was left` : '')
-        + (p.partial ? `\nThe rest continues ${dayLabel(d + 1)}` : '')
+        + (carriedIn ? `\n${fromTxt} · ${fmtDur(full)} was left` : '')
+        + (p.partial ? (hd != null ? `\nThe rest is held until ${dayLabel(hd)}` : `\nThe rest continues ${dayLabel(d + 1)}`) : '')
+        + (r.ot?.[m] && p.end > sh.end ? `\nRuns into overtime (until ${hhmm(p.end)})` : '')
         + (r.moved.has(id) ? `\nMoved here: ${machineOf(trial, j)} is down` : '')
       return p.segs.map((s, i) => (
         <Fragment key={`${id}:${i}`}>
@@ -974,18 +1109,34 @@ function DayBoard({
     const outgoing = r.carry.filter((id) => r.where[id] === m)
     const edge = (ids, dir) => {
       if (!ids.length) return null
-      const target = dir === 'in' ? d - 1 : d + 1
-      const label = dir === 'in' ? prevShort : nextShort
       const mine = selOrder ? ids.filter((id) => jobs[id]?.order === selOrder) : ids
       const pick = (selJob && ids.includes(selJob) ? selJob : mine[0]) || ids[0]
+      // Held leftovers jump to (or came from) the day of the hold, not the next / previous day.
+      const fromOf = (id) => {
+        const f = r.releasedFrom?.[id]
+        if (f == null) return d - 1
+        return f < 0 ? -1 : f
+      }
+      const toOf = (id) => holdDay(id) ?? d + 1
+      const target = dir === 'in' ? fromOf(pick) : toOf(pick)
+      const shortOf = (t) => (t < 0 ? DAY_SHORT[prevLastDay] : t > 4 ? DAY_SHORT[nextFirstDay] : DAY_SHORT[t])
+      const label = shortOf(target)
+      const held = dir === 'in' ? r.releasedFrom?.[pick] != null : holdDay(pick) != null
       const lines = ids.map((id) => {
-        const how = dir === 'in' ? (r.placed[id] ? 'carries on today' : 'still waiting')
-          : (r.placed[id]?.partial ? `rest ${fmtDur(r.remOut.get(id))}` : 'not started')
+        let how
+        if (dir === 'in') {
+          how = r.placed[id] ? 'carries on today' : 'still waiting'
+          if (r.releasedFrom?.[id] != null) how += ` · held until ${DAY_SHORT[d]}`
+        } else {
+          how = r.placed[id]?.partial ? `rest ${fmtDur(r.remOut.get(id))}` : 'not started'
+          if (holdDay(id) != null) how += ` · held until ${DAY_SHORT[holdDay(id)]}`
+        }
         return `• ${jobName(id)} — ${how}`
       })
       const where = dir === 'in'
         ? `From ${target >= 0 ? dayLabel(target) : `last week (${prevShort})`}`
-        : `Continues ${target <= 4 ? dayLabel(target) : `next week (${nextShort})`}`
+        : held ? `Held until ${dayLabel(target)}`
+          : `Continues ${target <= 4 ? dayLabel(target) : `next week (${nextShort})`}`
       const title = `${where} (${ids.length}):\n${lines.join('\n')}`
       const go = () => {
         // Across the week boundary: open the other ISO week with the job selected.
@@ -996,24 +1147,30 @@ function DayBoard({
         setSelOrder(jobs[pick]?.order ?? null)
       }
       return (
-        <button type="button" className={`pl-edge ${dir}${selOrder && !mine.length ? ' dim' : ''}${selJob && ids.includes(selJob) ? ' on' : ''}`}
+        <button type="button" className={`pl-edge ${dir}${held ? ' held' : ''}${selOrder && !mine.length ? ' dim' : ''}${selJob && ids.includes(selJob) ? ' on' : ''}`}
           style={{ '--c': colorOf(jobs[pick]?.order) }} title={title} onClick={go}
-          aria-label={`${ids.length} job${ids.length === 1 ? '' : 's'} ${dir === 'in' ? `carried in from ${label}` : `continue ${label}`}`}>
-          {dir === 'in' ? <>← {label}</> : <>{label} →</>}{ids.length > 1 && <b className="num">{ids.length}</b>}
+          aria-label={`${ids.length} job${ids.length === 1 ? '' : 's'} ${dir === 'in' ? `carried in from ${label}` : held ? `held until ${label}` : `continue ${label}`}`}>
+          {dir === 'in' ? <>← {label}</> : <>{held && '⏸'}{label} →</>}{ids.length > 1 && <b className="num">{ids.length}</b>}
         </button>
       )
     }
     return (
       <div key={m} className={`pl-lrow${down ? ' down' : ''}${selRow === m ? ' focus' : ''}`} data-row={m}>
         <div className="pl-rowhead">
-          <div className="l1"><span className="mn" title={m}>{m}</span><span className={`pc ${loadClass(u)} num`} title="Busy">{pctTxt(u)}</span></div>
+          <div className="l1"><span className="mn" title={m}>{m}</span><span className={`pc ${loadClass(u)} num`} title={`Busy — of ${fmtDur(r.avail?.[m] ?? 0)} available${otM ? ` (incl. ${otLong(otM)} overtime)` : ''}`}>{pctTxt(u)}</span></div>
           <div className="l2">
             {opCtl}
+            {!down && (
+              <select className={`pl-otsel${otM ? ' on' : ''}`} value={otM} onChange={(e) => setOvertime(m, Number(e.target.value))}
+                aria-label={`Overtime on ${m}`} title={otM ? `Overtime ${otLong(otM)} — until ${hhmm(sh.end + otM)}` : 'Overtime after the shift end'}>
+                {OVERTIME_CHOICES.map((x) => <option key={x} value={x}>{x ? otTxt(x) : 'OT'}</option>)}
+              </select>
+            )}
             <button type="button" className="pl-mini" onClick={() => toggleDown(m)} title={down ? 'Machine is back in action' : 'Machine is out of action today'}>{down ? 'Back' : 'Down'}</button>
           </div>
         </div>
         <div className="pl-edgecell in">{edge(incoming, 'in')}</div>
-        <div className="pl-track">{bands}{vlines}{blocks}</div>
+        <div className="pl-track">{bands}{otZone(m)}{vlines}{blocks}</div>
         <div className="pl-edgecell out">{edge(outgoing, 'out')}</div>
       </div>
     )
@@ -1058,7 +1215,8 @@ function FlowMap({ oid, r, curJob, routes, jobs, trial, colorOf, setSelJob, setS
               let when = ''
               if (!id) when = s.reason === 'done' ? 'done' : 'no time set'
               else if (r && r.placed[id]) when = hhmm(r.placed[id].start)
-              else if (r && r.spilled.has(id)) when = r.d >= 4 ? 'next week' : 'next day'
+              else if (r && r.holdInfo?.[id]) when = `held → ${DAY_SHORT[r.holdInfo[id].until]}`
+              else if (r && r.spilled.has(id)) when = r.holdOut?.[id] != null ? `held → ${DAY_SHORT[r.holdOut[id]]}` : r.d >= 4 ? 'next week' : 'next day'
               return (
                 <Fragment key={s.stepId}>
                   {si > 0 && <span className="arrow">→</span>}
@@ -1095,14 +1253,64 @@ function DayPicker({ oid, cur, sug, onPick }) {
   )
 }
 
+// Pick the day leftover work waits for (days up to `from` can't be chosen).
+function HoldPicker({ label, from, cur, onPick, note }) {
+  return (
+    <div>
+      <div className="lbl">{label}</div>
+      <div className="pl-daypick" role="group" aria-label={label}>
+        {DAY_SHORT.map((s, i) => (
+          <button type="button" key={s} aria-pressed={i === cur} disabled={i <= from} onClick={() => onPick(i)}>{s}</button>
+        ))}
+      </div>
+      {note && <div className="sub" style={{ fontSize: 11 }}>{note}</div>}
+    </div>
+  )
+}
+
 function Panel({
   r, d, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators, selOrder, selJob, setSelOrder, setSelJob,
   jobName, productName, orderStatus, dayLabel, effDay, pickStartDay, setJobOp, placeJob, nudge, weekDates, prevName,
+  cinSet, carryDayOf, moveCarry, setHold, setDayIdx,
 }) {
   const flowProps = { routes, jobs, trial, colorOf, setSelJob, setSelOrder }
   const clear = <button type="button" className="pl-linkbtn" onClick={() => { setSelJob(null); setSelOrder(null) }}>Clear selection</button>
   // An order that started in an earlier week has no start day this week.
   const fromEarlier = (oid) => !!info.get(oid)?.carried && effDay(oid) == null
+  const cinOrders = new Set([...(cinSet || [])].map((id) => jobs[id]?.order))
+  const pick = (id) => { setSelJob(id); setSelOrder(jobs[id]?.order ?? null) }
+
+  // Where an order's leftover work goes: last week's leftovers (start day) and
+  // work carried out of today / held from an earlier day (continue day).
+  const carryCtl = (oid) => {
+    const out = []
+    if (cinOrders.has(oid)) {
+      const cd = carryDayOf(oid)
+      out.push(
+        <HoldPicker key="cin" label="Leftover work from last week starts on" from={-1} cur={cd}
+          onPick={(i) => { moveCarry(oid, i); setDayIdx(i) }}
+          note={cd > 0 ? `Held until ${DAY_SHORT[cd]}; it still goes first that morning.` : 'It goes first thing that morning.'} />,
+      )
+    }
+    const outIds = r.holiday ? [] : (r.carry || []).filter((id) => jobs[id]?.order === oid)
+    if (outIds.length && d < 4) {
+      const hold = trial.holdCarry?.[oid]?.[d]
+      out.push(
+        <HoldPicker key="out" label="Leftover work continues on" from={d} cur={hold ?? d + 1} onPick={(i) => setHold(oid, d, i)}
+          note={hold != null ? `${outIds.length} job${outIds.length === 1 ? '' : 's'} held until ${DAY_SHORT[hold]} (first thing that morning).`
+            : `${outIds.length} job${outIds.length === 1 ? '' : 's'} carry over to ${DAY_SHORT[d + 1]}.`} />,
+      )
+    }
+    const heldIds = (r.held || []).filter((id) => jobs[id]?.order === oid && r.holdInfo?.[id]?.from >= 0)
+    if (heldIds.length) {
+      const { from, until } = r.holdInfo[heldIds[0]]
+      out.push(
+        <HoldPicker key="held" label={`Held from ${DAY_SHORT[from]} — continues on`} from={from} cur={until} onPick={(i) => setHold(oid, from, i)}
+          note={`${heldIds.length} job${heldIds.length === 1 ? '' : 's'} waiting today.`} />,
+      )
+    }
+    return out
+  }
 
   if (selJob && jobs[selJob]) {
     const id = selJob
@@ -1116,9 +1324,13 @@ function Panel({
     const op = operatorFor(trial, opsByMachine, d, id, m)
     const others = allOperators.filter((x) => !ops.includes(x))
     const onToday = !!p || r.spilled.has(id) || r.noMachine.has(id)
+    const hOut = r.holdOut?.[id]
+    const hIn = r.holdInfo?.[id]
+    const relFrom = r.releasedFrom?.[id]
     let timeTxt = 'Not on this day'
-    if (p) timeTxt = `${hhmm(p.start)} – ${hhmm(p.end)}`
-    else if (onToday) timeTxt = r.d >= 4 ? 'Moves to next week' : 'Moves to next day'
+    if (p) timeTxt = `${hhmm(p.start)} – ${hhmm(p.end)}${r.sh && p.end > r.sh.end ? ' (overtime)' : ''}`
+    else if (hIn) timeTxt = `Held until ${DAY_SHORT[hIn.until]}`
+    else if (onToday) timeTxt = hOut != null ? `Held until ${DAY_SHORT[hOut]}` : r.d >= 4 ? 'Moves to next week' : 'Moves to next day'
     const paused = p && p.segs.length > 1
       ? r.sh.breaks.filter((b) => b[0] >= p.start && b[1] <= p.end).map((b) => String(b[2] || 'break').toLowerCase()).join(', ')
       : ''
@@ -1133,10 +1345,11 @@ function Panel({
           <dt>Step</dt><dd>{j.si + 1} of {j.nSteps}</dd>
           <dt>Time</dt><dd>{timeTxt}</dd>
           {r.remIn?.has(id) && r.carriedIn.has(id) && (
-            <><dt>Today</dt><dd>Carries on from {prevName} · {fmtDur(r.remIn.get(id))} was left</dd></>
+            <><dt>Today</dt><dd>Carries on from {relFrom == null ? prevName : relFrom < 0 ? 'last week' : DAY_SHORT[relFrom]}
+              {relFrom != null ? ` (held until ${DAY_SHORT[d]})` : ''} · {fmtDur(r.remIn.get(id))} was left</dd></>
           )}
           {p?.partial && (
-            <><dt>Rest</dt><dd style={{ color: 'var(--pl-warn)' }}>{fmtDur(r.remOut.get(id))} continues {dayLabel(d + 1)}</dd></>
+            <><dt>Rest</dt><dd style={{ color: 'var(--pl-warn)' }}>{fmtDur(r.remOut.get(id))} {hOut != null ? `held until ${dayLabel(hOut)}` : `continues ${dayLabel(d + 1)}`}</dd></>
           )}
           {p && p.segs.length > 1 && (
             <><dt>Runs</dt><dd>{p.segs.map((s, i) => <Fragment key={i}>{i > 0 && <br />}{hhmm(s[0])}–{hhmm(s[1])}</Fragment>)}<br />
@@ -1173,8 +1386,9 @@ function Panel({
           <button type="button" className="pl-btn" disabled={!p} onClick={() => nudge(1)}>Run later</button>
         </div>
         {fromEarlier(j.order)
-          ? <div className="sub">This order started in an earlier week; its leftovers run first thing this week.</div>
+          ? (!cinOrders.has(j.order) && <div className="sub">This order started in an earlier week.</div>)
           : <DayPicker oid={j.order} cur={effDay(j.order)} sug={inf?.suggested ?? null} onPick={pickStartDay} />}
+        {carryCtl(j.order)}
         <div><div className="lbl">This order through the factory</div><FlowMap oid={j.order} r={r} curJob={id} {...flowProps} /></div>
         {clear}
       </>
@@ -1193,38 +1407,113 @@ function Panel({
           <span className={`pl-chip ${st.cls}`}>{st.text}</span>
         </div>
         {fromEarlier(selOrder)
-          ? <div className="sub">Started in an earlier week; its leftovers run first thing this week.</div>
+          ? (!cinOrders.has(selOrder) && <div className="sub">Started in an earlier week.</div>)
           : <DayPicker oid={selOrder} cur={effDay(selOrder)} sug={inf?.suggested ?? null} onPick={pickStartDay} />}
+        {carryCtl(selOrder)}
         <div><div className="lbl">Parts and machine steps</div><FlowMap oid={selOrder} r={r} curJob={null} {...flowProps} /></div>
         {clear}
       </>
     )
   }
 
-  const opHours = Object.entries(r.byOp).map(([name, ids]) => [name, ids.reduce((s, id) => s + r.placed[id].worked, 0)]).sort((a, b) => b[1] - a[1])
+  // Operator hours include overtime; the overtime part is shown separately.
+  const normalEnd = r.sh?.end ?? 0
+  const opHours = Object.entries(r.byOp).map(([name, ids]) => [
+    name,
+    ids.reduce((s, id) => s + r.placed[id].worked, 0),
+    ids.reduce((s, id) => s + otWorked(r.placed[id], normalEnd), 0),
+  ]).sort((a, b) => b[1] - a[1])
   const placedIds = Object.keys(r.placed)
   const unassigned = placedIds.filter((id) => !operatorFor(trial, opsByMachine, d, id, r.where[id]))
+  const otRows = (r.mids || []).filter((m) => r.ot?.[m] > 0).map((m) => {
+    const used = r.queue[m].filter((id) => r.placed[id]).reduce((s, id) => s + otWorked(r.placed[id], normalEnd), 0)
+    return { m, ot: r.ot[m], used }
+  })
+  const otTotal = otRows.reduce((s, x) => s + x.ot, 0)
+  const otUsed = otRows.reduce((s, x) => s + x.used, 0)
+  const dayEnd = Math.max(normalEnd, ...Object.values(r.ends || {}))
+  // Carry-over grouped by order, each with a "Hold until" day select.
+  const carryByOrder = []
+  for (const id of r.carry || []) {
+    const oid = jobs[id]?.order
+    let g = carryByOrder.find((x) => x.oid === oid)
+    if (!g) { g = { oid, ids: [] }; carryByOrder.push(g) }
+    g.ids.push(id)
+  }
+  const heldByOrder = []
+  for (const id of r.held || []) {
+    const oid = jobs[id]?.order
+    let g = heldByOrder.find((x) => x.oid === oid)
+    if (!g) { g = { oid, ids: [], ...r.holdInfo[id] }; heldByOrder.push(g) }
+    g.ids.push(id)
+  }
+  const chip = (id) => (
+    <span key={id} role="button" tabIndex={0} style={{ '--c': colorOf(jobs[id].order) }} title="Select this job"
+      onClick={() => pick(id)} onKeyDown={(e) => { if (e.key === 'Enter') pick(id) }}>
+      {jobs[id].part} — {r.where?.[id] || machineOf(trial, jobs[id])}
+      {r.placed[id]?.partial ? ` (rest, ${fmtDur(r.remOut.get(id))})` : ''}{r.noMachine.has(id) ? ' (down)' : ''}
+    </span>
+  )
   return (
     <>
       <div>
         <h2>{fmtDay(weekDates[d])}</h2>
         <div className="sub num">
-          {r.holiday ? 'Public holiday — no shift' : `${placedIds.length} jobs on ${r.mids.length} machines · shift ${hhmm(r.sh.start)}–${hhmm(r.sh.end)}`}
+          {r.holiday ? 'Public holiday — no shift'
+            : `${placedIds.length} jobs on ${r.mids.length} machines · shift ${hhmm(r.sh.start)}–${hhmm(r.sh.end)}${dayEnd > normalEnd ? ` · overtime until ${hhmm(dayEnd)}` : ''}`}
         </div>
       </div>
       {r.carry.length > 0 && (
         <div className="pl-spill">
           <h3>{r.carry.length} job{r.carry.length === 1 ? '' : 's'} carry over to {dayLabel(d + 1)}</h3>
-          <div className="chips">
-            {r.carry.slice(0, 80).map((id) => (
-              <span key={id} role="button" tabIndex={0} style={{ '--c': colorOf(jobs[id].order) }}
-                onClick={() => { setSelJob(id); setSelOrder(jobs[id].order) }}
-                onKeyDown={(e) => { if (e.key === 'Enter') { setSelJob(id); setSelOrder(jobs[id].order) } }}>
-                {productName(jobs[id].order)} · {jobs[id].part} — {machineOf(trial, jobs[id])}
-                {r.placed[id]?.partial ? ` (rest, ${fmtDur(r.remOut.get(id))})` : ''}{r.noMachine.has(id) ? ' (down)' : ''}
-              </span>
+          {carryByOrder.slice(0, 30).map((g) => {
+            const hold = trial.holdCarry?.[g.oid]?.[d]
+            return (
+              <div key={g.oid} className="pl-spillgrp" style={{ '--c': colorOf(g.oid) }}>
+                <div className="gh">
+                  <button type="button" className="pl-linkbtn on" onClick={() => pick(g.ids[0])}>{productName(g.oid)}</button>
+                  {d < 4 && !r.holiday && (
+                    <label className="hold">
+                      <span>Hold until</span>
+                      <select value={hold ?? d + 1} onChange={(e) => setHold(g.oid, d, Number(e.target.value))} aria-label={`Hold ${productName(g.oid)}'s leftovers until`}>
+                        {DAY_SHORT.map((s, i) => (i > d ? <option key={s} value={i}>{i === d + 1 ? `${s} (next day)` : s}</option> : null))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+                <div className="chips">{g.ids.map(chip)}</div>
+              </div>
+            )
+          })}
+          {carryByOrder.length > 30 && <span className="pl-muted">+ {carryByOrder.length - 30} more orders</span>}
+        </div>
+      )}
+      {heldByOrder.length > 0 && (
+        <div className="pl-spill held">
+          <h3>{r.held.length} job{r.held.length === 1 ? '' : 's'} held today</h3>
+          {heldByOrder.map((g) => (
+            <div key={g.oid} className="pl-spillgrp" style={{ '--c': colorOf(g.oid) }}>
+              <div className="gh">
+                <button type="button" className="pl-linkbtn on" onClick={() => pick(g.ids[0])}>{productName(g.oid)}</button>
+                <span className="pl-muted">{g.from < 0 ? 'from last week' : `from ${DAY_SHORT[g.from]}`} · until</span>
+                <select value={g.until} aria-label={`${productName(g.oid)}: held until`}
+                  onChange={(e) => (g.from < 0 ? moveCarry(g.oid, Number(e.target.value)) : setHold(g.oid, g.from, Number(e.target.value)))}>
+                  {DAY_SHORT.map((s, i) => (i > g.from ? <option key={s} value={i}>{s}</option> : null))}
+                </select>
+              </div>
+              <div className="chips">{g.ids.map(chip)}</div>
+            </div>
+          ))}
+        </div>
+      )}
+      {otRows.length > 0 && (
+        <div>
+          <div className="lbl">Overtime</div>
+          <div className="pl-oplist num">
+            {otRows.map((x) => (
+              <div key={x.m}><span>{x.m}</span><span>{otLong(x.ot)} · until {hhmm(normalEnd + x.ot)}{x.used < x.ot - 0.5 ? ` · ${fmtDur(x.used)} used` : ''}</span></div>
             ))}
-            {r.carry.length > 80 && <span>+ {r.carry.length - 80} more</span>}
+            <div className="tot"><span>Total overtime</span><span>{hrs(otTotal)} on {otRows.length} machine{otRows.length === 1 ? '' : 's'} · {hrs(otUsed)} used</span></div>
           </div>
         </div>
       )}
@@ -1241,7 +1530,9 @@ function Panel({
         <div>
           <div className="lbl">Operator hours</div>
           <div className="pl-oplist num">
-            {opHours.map(([name, min]) => <div key={name}><span>{name}</span><span>{fmtDur(min)}</span></div>)}
+            {opHours.map(([name, min, ot]) => (
+              <div key={name}><span>{name}</span><span>{fmtDur(min)}{ot > 0.5 ? <em className="otn"> incl. {fmtDur(ot)} overtime</em> : null}</span></div>
+            ))}
             {unassigned.length > 0 && <div className="muted"><span>No operator set</span><span>{unassigned.length} jobs</span></div>}
             {!opHours.length && !unassigned.length && <div className="muted"><span>Nothing running</span></div>}
           </div>
@@ -1464,6 +1755,33 @@ svg.pl-flow path.dim { opacity: .12; }
 .pl-spill h3 { margin: 0; font-size: 13px; color: var(--pl-warn); }
 .pl-spill .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .pl-spill .chips span { --c: var(--pl-c1); font-size: 11.5px; padding: 3px 8px; border-radius: 8px; background: var(--pl-surface); border: 1px solid color-mix(in srgb, var(--c) 50%, transparent); cursor: pointer; }
+.pl-spillgrp { --c: var(--pl-c1); display: grid; gap: 4px; padding-left: 8px; border-left: 3px solid var(--c); }
+.pl-spillgrp .gh { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+.pl-spillgrp .gh .pl-linkbtn.on { color: var(--pl-ink); font-size: 12px; text-decoration: none; }
+.pl-spillgrp .gh .pl-linkbtn.on:hover { text-decoration: underline; }
+.pl-spillgrp .hold { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; font-size: 11px; color: var(--pl-ink-2); }
+.pl-panel .pl-spillgrp select { width: auto; padding: 1px 4px; font-size: 11px; border-radius: 6px; }
+.pl-spill.held { background: color-mix(in srgb, var(--pl-ink) 4%, var(--pl-surface)); border-color: var(--pl-line-2); }
+.pl-spill.held h3 { color: var(--pl-ink-2); }
+.pl-oplist .tot { border-top: 1px solid var(--pl-line); padding-top: 4px; font-weight: 600; }
+.pl-oplist .otn { font-style: normal; color: var(--pl-accent-ink); font-size: 11px; }
+.pl-daypick button:disabled { opacity: .35; cursor: default; }
+/* Overtime */
+.pl-otband { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--pl-accent) 16%, transparent); border-left: 1.5px solid color-mix(in srgb, var(--pl-accent) 70%, transparent); pointer-events: none; }
+.pl-otband.off { background: repeating-linear-gradient(135deg, transparent 0 5px, color-mix(in srgb, var(--pl-ink) 5%, transparent) 5px 10px); border-left: 0; }
+.pl-otband.head { background: color-mix(in srgb, var(--pl-accent) 10%, transparent); }
+.pl-tick.ot { color: var(--pl-accent-ink); font-weight: 700; }
+.pl-rowhead .pl-otsel { flex: 0 0 auto; width: auto; padding: 0 1px; font-size: 10px; font-weight: 600; color: var(--pl-ink-3); border-radius: 5px; }
+.pl-rowhead .pl-otsel.on { color: var(--pl-accent-ink); background: color-mix(in srgb, var(--pl-accent) 16%, var(--pl-surface)); border-color: color-mix(in srgb, var(--pl-accent) 60%, transparent); }
+.pl-otall { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--pl-ink-2); margin-left: auto; border: 1px solid var(--pl-line); border-radius: 10px; padding: 4px 8px; background: var(--pl-surface); }
+.pl-otall.on { border-color: color-mix(in srgb, var(--pl-accent) 60%, transparent); background: color-mix(in srgb, var(--pl-accent) 10%, var(--pl-surface)); color: var(--pl-accent-ink); }
+.pl-otall select { font: inherit; font-size: 12px; color: var(--pl-ink); border: 1px solid var(--pl-line-2); border-radius: 7px; padding: 2px 4px; background: var(--pl-surface); }
+.pl-chip.ot { background: color-mix(in srgb, var(--pl-accent) 18%, transparent); color: var(--pl-accent-ink); justify-self: start; }
+.pl-edge.held { border-style: dotted; }
+/* Last week's leftovers: draggable dashed cards */
+.pl-card.carry { border: 1.5px dashed color-mix(in srgb, var(--c) 60%, var(--pl-line-2)); box-shadow: none; padding: 8px 9px 8px 12px; }
+.pl-card.carry .p { font-size: 12.5px; }
+.pl-card.carry.here { background: color-mix(in srgb, var(--c) 6%, var(--pl-surface)); }
 .pl-card-flat { background: var(--pl-surface); border: 1px solid var(--pl-line); border-radius: 14px; padding: 14px 16px; box-shadow: var(--pl-shadow); font-size: 13px; color: var(--pl-ink-2); }
 
 /* Panel */

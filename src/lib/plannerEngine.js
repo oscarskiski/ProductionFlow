@@ -333,14 +333,50 @@ export function buildPlannerJobs({
 
 // ------------------------------------------------------------ state helpers
 
-export const EMPTY_TRIAL = Object.freeze({ pins: {}, queues: {}, assign: {}, down: {}, dayOps: {}, jobOps: {} })
+export const EMPTY_TRIAL = Object.freeze({
+  pins: {}, queues: {}, assign: {}, down: {}, dayOps: {}, jobOps: {},
+  carryPins: {}, holdCarry: {}, overtime: {}, overtimeDay: {},
+})
 
+/** Overtime choices (minutes after the normal shift end). */
+export const OVERTIME_CHOICES = [0, 30, 60, 90, 120, 180]
+
+/**
+ * Trial state for one week:
+ *   pins       { orderId: dayIdx }          — start day of an order
+ *   queues     { d: { machine: [ids] } }    — manual queue order per day
+ *   assign     { jobId: machine }           — job moved to an alternative machine
+ *   down       { "d:machine": true }        — machine out of action
+ *   dayOps / jobOps                         — operators
+ *   carryPins  { orderId: dayIdx }          — last week's leftovers of an order wait until that day
+ *   holdCarry  { orderId: { fromDay: untilDay } } — leftovers carried out of `fromDay` wait until `untilDay`
+ *   overtime   { "d:machine": minutes }     — extra minutes after the shift end (0 = none, overrides the day)
+ *   overtimeDay { d: minutes }              — overtime for every machine that day
+ */
 export function normaliseTrial(t) {
   const s = t && typeof t === 'object' ? t : {}
+  const hc = {}
+  for (const [oid, v] of Object.entries(s.holdCarry || {})) if (v && typeof v === 'object') hc[oid] = { ...v }
   return {
     pins: { ...(s.pins || {}) }, queues: { ...(s.queues || {}) }, assign: { ...(s.assign || {}) },
     down: { ...(s.down || {}) }, dayOps: { ...(s.dayOps || {}) }, jobOps: { ...(s.jobOps || {}) },
+    carryPins: { ...(s.carryPins || {}) }, holdCarry: hc,
+    overtime: { ...(s.overtime || {}) }, overtimeDay: { ...(s.overtimeDay || {}) },
   }
+}
+
+/** Overtime minutes for machine `m` on day `d`: the machine's own value
+ *  (an explicit 0 = none) wins over the day's "all machines" value. */
+export function overtimeFor(state, d, m) {
+  const k = `${d}:${m}`
+  const own = state?.overtime
+  if (own && Object.prototype.hasOwnProperty.call(own, k)) return Math.max(0, Number(own[k]) || 0)
+  return Math.max(0, Number(state?.overtimeDay?.[d]) || 0)
+}
+
+/** A machine's shift for the day: the normal shift, ending `ot` minutes later. */
+export function withOvertime(sh, ot) {
+  return sh && ot > 0 ? { ...sh, end: sh.end + ot, normalEnd: sh.end } : sh
 }
 
 /** Machine a job runs on (user's move wins when it's a valid alternative). */
@@ -367,7 +403,7 @@ export function operatorFor(state, opsByMachine, d, id, m) {
  * @param ids  job ids to run today (carried first)
  * @param carried  ids carried in from the previous day (they keep their order and go first)
  * @param remIn    Map<id, minutes still to do> for jobs carried in
- * @returns { d, sh, holiday, mids, queue, where, placed: { id: { start, end, segs, worked, partial? } },
+ * @returns { d, sh, holiday, mids, queue, where, placed: { id: { start, end, segs, worked, partial? } }, ot, ends, avail,
  *            spilled, carry, remIn, remOut, util, carriedIn, conflicts, byOp, moved, noMachine }
  */
 export function simulateDay(ctx, day, ids, carried, remIn = new Map()) {
@@ -392,9 +428,12 @@ export function simulateDay(ctx, day, ids, carried, remIn = new Map()) {
     return {
       d, sh, holiday: day.holiday || true, mids: [], queue: {}, where: {}, placed: {}, spilled: new Set(ids),
       carry, remIn, remOut: new Map(carry.map((id) => [id, durOf(id)])), util: {}, carriedIn: new Set(carried),
-      conflicts: [], byOp: {}, moved: new Set(), noMachine: new Set(),
+      conflicts: [], byOp: {}, moved: new Set(), noMachine: new Set(), ot: {}, ends: {}, avail: {},
     }
   }
+  // Jobs held back today (their order's leftovers wait for a later day): the
+  // steps after them can't run either.
+  const waiting = day.waiting || new Set()
 
   // Where each job runs today. A job on a machine that is down moves to the
   // least-loaded alternative; with no alternative it waits for the next day.
@@ -417,14 +456,20 @@ export function simulateDay(ctx, day, ids, carried, remIn = new Map()) {
   const candidates = new Set([...Object.keys(byM), ...[...hadWork].filter((m) => isDown(state, d, m))])
   const mids = [...candidates].sort((a, b) => (orderIdx.get(a) ?? 1e9) - (orderIdx.get(b) ?? 1e9) || a.localeCompare(b))
 
-  const queue = {}, ptr = {}, free = {}
+  // Each machine's own working window: the shift, plus its overtime (work
+  // simply continues after the normal end; no extra breaks).
+  const queue = {}, ptr = {}, free = {}, ot = {}, shOf = {}, ends = {}
   for (const m of mids) {
     const own = byM[m] || []
     const set = new Set(own)
+    // A manual queue order (the user's drag) wins over "leftovers first".
     const ov = [...new Set(((state.queues?.[d] || {})[m] || []).filter((id) => set.has(id)))]
     const ovs = new Set(ov)
     queue[m] = [...ov, ...own.filter((id) => !ovs.has(id)).sort(cmp)]
     ptr[m] = 0
+    ot[m] = isDown(state, d, m) ? 0 : overtimeFor(state, d, m)
+    shOf[m] = withOvertime(sh, ot[m])
+    ends[m] = shOf[m].end
     free[m] = sh.start
   }
 
@@ -437,6 +482,7 @@ export function simulateDay(ctx, day, ids, carried, remIn = new Map()) {
   // A step can start once the steps before it are fully done today.
   const ready = (id) => jobs[id].preds.every((p) => !today.has(p) || (placed[p] && !placed[p].partial))
   noMachine.forEach(spill)
+  for (const id of ids) if (jobs[id].preds.some((p) => waiting.has(p))) spill(id)
 
   for (let guard = 0; guard < 50000; guard++) {
     let best = null, blocked = false
@@ -447,23 +493,24 @@ export function simulateDay(ctx, day, ids, carried, remIn = new Map()) {
       const id = q[ptr[m]]
       if (!ready(id)) { blocked = true; continue }
       const predEnd = Math.max(-1, ...jobs[id].preds.filter((p) => today.has(p)).map((p) => placed[p].end + travel))
-      const start = skipBreaks(Math.max(free[m], predEnd), sh)
+      const start = skipBreaks(Math.max(free[m], predEnd), shOf[m])
       if (!best || start < best.start) best = { m, id, start }
     }
     if (best) {
       const id = best.id
       const dur = durOf(id)
-      const run = placeWork(best.start, dur, sh)
+      const msh = shOf[best.m]
+      const run = placeWork(best.start, dur, msh)
       if (run) {
         placed[id] = { start: run.segs[0][0], end: run.end, segs: run.segs, worked: dur }
         free[best.m] = run.end
       } else {
-        const fill = fillToEnd(best.start, sh)
+        const fill = fillToEnd(best.start, msh)
         if (fill.worked >= MIN_SPLIT) {
-          // Run until the end of the day; the rest continues tomorrow and the
-          // next steps wait for it.
+          // Run until the end of the day (incl. overtime); the rest continues
+          // tomorrow and the next steps wait for it.
           placed[id] = { start: fill.segs[0][0], end: fill.segs[fill.segs.length - 1][1], segs: fill.segs, worked: fill.worked, partial: true }
-          free[best.m] = sh.end
+          free[best.m] = msh.end
           remOut.set(id, Math.round((dur - fill.worked) * 1000) / 1000)
           jobs[id].succs.forEach((s) => today.has(s) && spill(s))
         } else spill(id)
@@ -484,9 +531,12 @@ export function simulateDay(ctx, day, ids, carried, remIn = new Map()) {
     if (!fixed) { mids.forEach((m) => queue[m].slice(ptr[m]).forEach(spill)); break }
   }
 
-  const avail = workMinutes(sh)
-  const util = {}
-  for (const m of mids) util[m] = avail > 0 ? queue[m].filter((id) => placed[id]).reduce((s, id) => s + placed[id].worked, 0) / avail : 0
+  // Utilisation against each machine's own available minutes (overtime included).
+  const util = {}, avail = {}
+  for (const m of mids) {
+    avail[m] = workMinutes(shOf[m])
+    util[m] = avail[m] > 0 ? queue[m].filter((id) => placed[id]).reduce((s, id) => s + placed[id].worked, 0) / avail[m] : 0
+  }
   // Carried to tomorrow: jobs with no machine, part-done jobs (their rest) and
   // jobs that didn't start — in queue order, so leftovers go first next morning.
   const nm = new Set(noMachine)
@@ -512,7 +562,7 @@ export function simulateDay(ctx, day, ids, carried, remIn = new Map()) {
   }
   return {
     d, sh, holiday: false, mids, queue, where, placed, spilled, carry, remIn, remOut, util,
-    carriedIn: new Set(carried), conflicts, byOp, moved: new Set(moved), noMachine: nm,
+    carriedIn: new Set(carried), conflicts, byOp, moved: new Set(moved), noMachine: nm, ot, ends, avail,
   }
 }
 
@@ -524,28 +574,66 @@ export function simulateDay(ctx, day, ids, carried, remIn = new Map()) {
  * @param carryIn    job ids left over from last week (they go first on Monday, in this order);
  *                   their jobs must be in ctx.jobs / ctx.jobsByOrder
  * @param remIn      Map<id, minutes still to do> for the carried-in jobs
+ * Leftovers can wait: state.carryPins[orderId] = d holds that order's carried-in
+ * jobs until day d; state.holdCarry[orderId][from] = d holds the jobs it carries
+ * out of day `from` until day d. Held jobs keep their remaining minutes, the
+ * steps after them wait too, and they go first on the day they're released.
+ * Each day result gets held (ids waiting all day), holdInfo { id: { from, until } },
+ * releasedFrom { id: from } (released this morning) and holdOut { id: until }.
  * @returns { days, nextWeek: [ids], nextRemain: Map, carryIn: [ids], carryInRemain: Map,
  *            finish: { orderId: dayIdx | 5 (next week) | -1 } } — finish also covers
  *            orders that only appear through carryIn
  */
 export function planWeek(ctx, days, orderDays, carryIn = [], remIn = new Map()) {
-  const { jobs, jobsByOrder, orderRank = {} } = ctx
+  const { jobs, jobsByOrder, orderRank = {}, state = {} } = ctx
+  const carryPins = state.carryPins || {}
+  const holdCarry = state.holdCarry || {}
+  const lastDay = days.length - 1
   const out = []
   const cin = [...new Set(carryIn)].filter((id) => jobs[id])
   const rem0 = new Map(cin.map((id) => [id, remIn.has(id) ? remIn.get(id) : jobs[id].dur]))
   const inSet = new Set(cin)
-  let carried = cin
-  let rem = rem0
+  // Leftovers that wait for a later day: id → { from (-1 = last week), until }.
+  // They keep their remaining minutes and go first on the day they're released.
+  let held = new Map()
+  let carried = []
+  for (const id of cin) {
+    const pin = Number(carryPins[jobs[id].order])
+    if (pin > 0 && pin <= lastDay) held.set(id, { from: -1, until: pin })
+    else carried.push(id)
+  }
+  let rem = new Map(rem0)
   const sorted = [...orderDays].sort((a, b) => (orderRank[a.id] ?? 1e9) - (orderRank[b.id] ?? 1e9))
   for (let d = 0; d < days.length; d++) {
-    const carrySet = new Set(carried)
+    const releasedFrom = {}
+    const released = []
+    for (const [id, h] of held) {
+      if (h.until <= d) { released.push(id); releasedFrom[id] = h.from }
+    }
+    held = new Map([...held].filter(([, h]) => h.until > d))
+    const today = [...released, ...carried]
+    const waiting = new Set(held.keys())
+    const holdInfo = Object.fromEntries([...held].map(([id, h]) => [id, { ...h }]))
+    const carrySet = new Set(today)
     const fresh = sorted.filter((o) => o.day === d).flatMap((o) => jobsByOrder[o.id] || [])
-      .filter((id) => !carrySet.has(id) && !inSet.has(id))
-    const r = simulateDay(ctx, { ...days[d], d }, [...carried, ...fresh], carried, rem)
+      .filter((id) => !carrySet.has(id) && !inSet.has(id) && !waiting.has(id))
+    const r = simulateDay(ctx, { ...days[d], d, waiting }, [...today, ...fresh], today, rem)
+    r.held = [...waiting]          // waiting all day (not on any machine)
+    r.holdInfo = holdInfo
+    r.releasedFrom = releasedFrom  // released this morning after a hold
+    r.holdOut = {}                 // carried out of today but held until a later day
+    const nextRem = new Map(r.remOut)
+    for (const id of held.keys()) nextRem.set(id, rem.get(id))
+    carried = []
+    for (const id of r.carry) {
+      const until = Number(holdCarry[jobs[id].order]?.[d])
+      if (until > d + 1 && until <= lastDay) { held.set(id, { from: d, until }); r.holdOut[id] = until }
+      else carried.push(id)
+    }
     out.push(r)
-    carried = r.carry
-    rem = r.remOut
+    rem = nextRem
   }
+  carried = [...held.keys(), ...carried]
   const finish = {}
   const nextSet = new Set(carried)
   const finishOrders = new Set(orderDays.map((o) => o.id))
