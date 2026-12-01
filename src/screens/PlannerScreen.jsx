@@ -870,6 +870,35 @@ function DayBoard({
         </Fragment>
       ))
     })
+    // Edge markers: work carried in from yesterday (left) and work that
+    // continues or waits until tomorrow (right). Click to follow it.
+    const incoming = r.queue[m].filter((id) => r.carriedIn.has(id))
+    const outgoing = r.carry.filter((id) => r.where[id] === m)
+    const edge = (ids, dir) => {
+      if (!ids.length) return null
+      const target = dir === 'in' ? d - 1 : d + 1
+      const label = dir === 'in' ? (d > 0 ? DAY_SHORT[d - 1] : 'before') : (d < 4 ? DAY_SHORT[d + 1] : 'next wk')
+      const mine = selOrder ? ids.filter((id) => jobs[id]?.order === selOrder) : ids
+      const pick = (selJob && ids.includes(selJob) ? selJob : mine[0]) || ids[0]
+      const lines = ids.map((id) => {
+        const how = dir === 'in' ? (r.placed[id] ? 'carries on today' : 'still waiting')
+          : (r.placed[id]?.partial ? `rest ${fmtDur(r.remOut.get(id))}` : 'not started')
+        return `• ${jobName(id)} — ${how}`
+      })
+      const title = `${dir === 'in' ? `From ${dayLabel(target)}` : `Continues ${target <= 4 ? dayLabel(target) : 'next week'}`} (${ids.length}):\n${lines.join('\n')}`
+      const go = () => {
+        if (target >= 0 && target <= 4) setDayIdx(target)
+        setSelJob(pick)
+        setSelOrder(jobs[pick]?.order ?? null)
+      }
+      return (
+        <button type="button" className={`pl-edge ${dir}${selOrder && !mine.length ? ' dim' : ''}${selJob && ids.includes(selJob) ? ' on' : ''}`}
+          style={{ '--c': colorOf(jobs[pick]?.order) }} title={title} onClick={go}
+          aria-label={`${ids.length} job${ids.length === 1 ? '' : 's'} ${dir === 'in' ? `carried in from ${label}` : `continue ${label}`}`}>
+          {dir === 'in' ? <>← {label}</> : <>{label} →</>}{ids.length > 1 && <b className="num">{ids.length}</b>}
+        </button>
+      )
+    }
     return (
       <div key={m} className={`pl-lrow${down ? ' down' : ''}${selRow === m ? ' focus' : ''}`} data-row={m}>
         <div className="pl-rowhead">
@@ -879,7 +908,9 @@ function DayBoard({
             <button type="button" className="pl-mini" onClick={() => toggleDown(m)} title={down ? 'Machine is back in action' : 'Machine is out of action today'}>{down ? 'Back' : 'Down'}</button>
           </div>
         </div>
+        <div className="pl-edgecell in">{edge(incoming, 'in')}</div>
         <div className="pl-track">{bands}{vlines}{blocks}</div>
+        <div className="pl-edgecell out">{edge(outgoing, 'out')}</div>
       </div>
     )
   })
@@ -893,7 +924,9 @@ function DayBoard({
           <div className="pl-gantt" ref={ganttRef}>
             <div className="pl-timeh">
               <div className="pl-rowhead" style={{ color: 'var(--pl-ink-3)', fontSize: 11 }}>Machine · operator</div>
+              <div className="pl-edgecell in pl-edgehead">{d > 0 ? `← ${DAY_SHORT[d - 1]}` : ''}</div>
               <div className="pl-track">{bands}{ticks}</div>
+              <div className="pl-edgecell out pl-edgehead">{d < 4 ? `${DAY_SHORT[d + 1]} →` : 'next wk →'}</div>
             </div>
             {rows}
             <svg className="pl-flow" ref={flowRef} aria-hidden="true" />
@@ -1249,7 +1282,7 @@ html, body { margin:0; padding:0; min-height: 100vh; font-family: 'Inter', -appl
 @media (max-width: 1000px) { .pl-daywrap { grid-template-columns: minmax(0, 1fr); } }
 .pl-gridbox { min-width: 0; background: var(--pl-surface); border-radius: 16px; box-shadow: var(--pl-shadow); border: 1px solid var(--pl-line); overflow-x: auto; color: var(--pl-ink); }
 .pl-gantt { position: relative; min-width: 880px; }
-.pl-lrow { display: grid; grid-template-columns: 172px minmax(0, 1fr); border-bottom: 1px solid var(--pl-line); }
+.pl-lrow { display: grid; grid-template-columns: 172px 46px minmax(0, 1fr) 54px; border-bottom: 1px solid var(--pl-line); }
 .pl-rowhead { padding: 3px 8px; display: grid; gap: 1px; align-content: center; border-right: 1px solid var(--pl-line); min-width: 0; background: var(--pl-surface); }
 .pl-rowhead .l1, .pl-rowhead .l2 { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .pl-rowhead .mn { font-weight: 600; font-size: 12px; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
@@ -1260,6 +1293,17 @@ html, body { margin:0; padding:0; min-height: 100vh; font-family: 'Inter', -appl
 .pl-rowhead .op.muted { color: var(--pl-ink-3); font-style: italic; }
 .pl-rowhead .op.downlbl { color: var(--pl-bad); font-weight: 600; }
 .pl-mini { border: 1px solid var(--pl-line-2); background: var(--pl-surface); border-radius: 5px; padding: 0 5px; font: inherit; font-size: 10px; font-weight: 600; cursor: pointer; color: var(--pl-ink-2); height: 18px; }
+/* Edge markers: work carried in (left) / continuing tomorrow (right) */
+.pl-edgecell { display: flex; align-items: center; padding: 0 3px; min-width: 0; background: var(--pl-surface); }
+.pl-edgecell.in { justify-content: flex-end; border-right: 1px dashed var(--pl-line-2); }
+.pl-edgecell.out { justify-content: flex-start; border-left: 1px dashed var(--pl-line-2); }
+.pl-edgehead { font-size: 10px; color: var(--pl-ink-3); font-weight: 600; justify-content: center !important; }
+.pl-edge { --c: var(--pl-c1); display: inline-flex; align-items: center; gap: 3px; max-width: 100%; height: min(24px, calc(var(--rowh, 40px) - 6px)); padding: 0 6px; border-radius: 999px; font: inherit; font-size: 10.5px; font-weight: 700; white-space: nowrap; cursor: pointer; color: var(--pl-ink); background: color-mix(in srgb, var(--c) 18%, var(--pl-surface)); border: 1.5px dashed color-mix(in srgb, var(--c) 70%, transparent); transition: opacity .15s; }
+.pl-edge b { font-size: 10px; background: var(--c); color: var(--pl-surface); border-radius: 999px; padding: 0 5px; line-height: 15px; }
+.pl-edge:hover { border-style: solid; }
+.pl-edge.on { border-style: solid; box-shadow: 0 0 0 2px var(--pl-ink); }
+.pl-edge.dim { opacity: .3; }
+.pl-edge.out { border-color: color-mix(in srgb, var(--pl-warn) 75%, transparent); }
 .pl-track { position: relative; min-height: 40px; }
 .pl-lrow .pl-track { min-height: var(--rowh, 40px); height: var(--rowh, 40px); }
 .pl-gantt.tight .pl-job { top: 2px; bottom: 2px; padding: 1px 5px; display: flex; align-items: center; }
@@ -1278,7 +1322,7 @@ html, body { margin:0; padding:0; min-height: 100vh; font-family: 'Inter', -appl
 .pl-lrow.focus .pl-rowhead { box-shadow: inset 3px 0 0 var(--pl-accent); }
 .pl-band { position: absolute; top: 0; bottom: 0; background-image: repeating-linear-gradient(135deg, transparent 0 6px, var(--pl-break) 6px 12px); background-color: var(--pl-break); }
 .pl-vline { position: absolute; top: 0; bottom: 0; border-left: 1px solid var(--pl-line); }
-.pl-timeh { display: grid; grid-template-columns: 172px minmax(0, 1fr); border-bottom: 1px solid var(--pl-line-2); }
+.pl-timeh { display: grid; grid-template-columns: 172px 46px minmax(0, 1fr) 54px; border-bottom: 1px solid var(--pl-line-2); }
 .pl-timeh .pl-track { min-height: 36px; }
 .pl-tick { position: absolute; top: 4px; transform: translateX(-50%); font-size: 11px; color: var(--pl-ink-2); font-weight: 600; white-space: nowrap; }
 .pl-tick.br { font-size: 9.5px; color: var(--pl-ink-3); font-weight: 500; letter-spacing: .04em; text-transform: uppercase; top: 20px; }
