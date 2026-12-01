@@ -774,10 +774,20 @@ function DayBoard({
       })}
     </div>
   )
+  // Step across the week boundary like moving to the next day; the selected
+  // job (if any) comes along.
   const bar = (
     <div className="pl-daybar">
       <button type="button" className="pl-btn" onClick={() => setView('week')}>← Week</button>
+      <button type="button" className="pl-daytab pl-weekstep" onClick={() => jumpWeek?.(-1, prevLastDay, selJob, selOrder)}
+        title="Last day of the previous week">
+        <b>‹ {DAY_SHORT[prevLastDay]}</b><span className="pl-muted small">last week</span>
+      </button>
       {tabs}
+      <button type="button" className="pl-daytab pl-weekstep" onClick={() => jumpWeek?.(1, nextFirstDay, selJob, selOrder)}
+        title="First day of next week — where Friday's leftovers continue">
+        <b>{DAY_SHORT[nextFirstDay]} ›</b><span className="pl-muted small">next week</span>
+      </button>
     </div>
   )
   const panelProps = {
@@ -1048,7 +1058,7 @@ function FlowMap({ oid, r, curJob, routes, jobs, trial, colorOf, setSelJob, setS
               let when = ''
               if (!id) when = s.reason === 'done' ? 'done' : 'no time set'
               else if (r && r.placed[id]) when = hhmm(r.placed[id].start)
-              else if (r && r.spilled.has(id)) when = 'next day'
+              else if (r && r.spilled.has(id)) when = r.d >= 4 ? 'next week' : 'next day'
               return (
                 <Fragment key={s.stepId}>
                   {si > 0 && <span className="arrow">→</span>}
@@ -1108,7 +1118,7 @@ function Panel({
     const onToday = !!p || r.spilled.has(id) || r.noMachine.has(id)
     let timeTxt = 'Not on this day'
     if (p) timeTxt = `${hhmm(p.start)} – ${hhmm(p.end)}`
-    else if (onToday) timeTxt = 'Moves to next day'
+    else if (onToday) timeTxt = r.d >= 4 ? 'Moves to next week' : 'Moves to next day'
     const paused = p && p.segs.length > 1
       ? r.sh.breaks.filter((b) => b[0] >= p.start && b[1] <= p.end).map((b) => String(b[2] || 'break').toLowerCase()).join(', ')
       : ''
@@ -1381,6 +1391,8 @@ html, body { margin:0; padding:0; min-height: 100vh; font-family: 'Inter', -appl
 .pl-daytabs { display: flex; gap: 6px; flex-wrap: wrap; }
 .pl-daytab { border: 1px solid var(--pl-line); background: var(--pl-surface); color: var(--pl-ink); font: inherit; border-radius: 12px; padding: 6px 10px; cursor: pointer; display: grid; gap: 4px; min-width: 92px; text-align: left; }
 .pl-daytab[aria-pressed="true"] { border-color: var(--pl-ink); box-shadow: inset 0 0 0 1px var(--pl-ink); }
+.pl-weekstep { border-style: dashed; min-width: 74px; background: transparent; }
+.pl-weekstep:hover { border-style: solid; background: var(--pl-surface); }
 .pl-daytab b { font-size: 12.5px; }
 .pl-daytab .pl-load { height: 4px; }
 .pl-daywrap { display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 14px; align-items: start; }
