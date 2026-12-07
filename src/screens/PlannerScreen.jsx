@@ -408,7 +408,8 @@ export default function PlannerScreen() {
       commit((s) => { delete s.pullOT[oid] }, `${orderName(oid)}: leftover work is no longer done in ${DAY_SHORT[cur]} overtime.`)
       return
     }
-    if (cur === d || days[d]?.holiday) return
+    if (cur === d) return
+    if (days[d]?.holiday) { showToast(`${DAY_SHORT[d]} is a public holiday (${days[d].holiday}); pick another day.`, false); return }
     const after = normaliseTrial({ ...trial, pullOT: { ...trial.pullOT, [oid]: d } })
     const r = planFor(after).plan.days[d]
     const mine = (id) => jobs[id]?.order === oid
@@ -513,18 +514,19 @@ export default function PlannerScreen() {
   // "From last week" column = Monday again); kind 'pull' pulls the order's
   // leftover work into a day's overtime ('next' = the "Next week" column =
   // no longer pulled). `onTap` replaces the default click (open the day).
-  const dropOk = (kind, t, allowed) => {
+  // Any work day accepts a pulled order: pullOver decides between starting it
+  // earlier (day before it starts) and overtime (a day it runs).
+  const dropOk = (kind, t) => {
     if (t == null) return false
     if (t === 'tray') return kind === 'order'
     if (t === 'prev') return kind === 'carry'
     if (t === 'next') return kind === 'pull'
-    return kind !== 'pull' || allowed.includes(Number(t))
+    return true
   }
   const onCardPointerDown = (e, oid, kind = 'order', onTap = null) => {
     if (e.button !== 0 || e.target.closest('button, select, input')) return
     const el = e.currentTarget
     const drag = { x0: e.clientX, y0: e.clientY, moved: false, target: null }
-    const allowed = kind === 'pull' ? actionsRef.current.pullDays(oid) : []
     try { el.setPointerCapture(e.pointerId) } catch { /* old browsers */ }
     const move = (ev) => {
       const dx = ev.clientX - drag.x0, dy = ev.clientY - drag.y0
@@ -540,7 +542,7 @@ export default function PlannerScreen() {
       }
       drag.ghost.style.transform = `translate(${dx}px, ${dy}px) rotate(1.5deg)`
       let col = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('[data-pl-drop]')
-      if (col && !dropOk(kind, col.dataset.plDrop, allowed)) col = null
+      if (col && !dropOk(kind, col.dataset.plDrop)) col = null
       document.querySelectorAll('.pl-drop-on').forEach((c) => c !== col && c.classList.remove('pl-drop-on'))
       col?.classList.add('pl-drop-on')
       drag.target = col ? col.dataset.plDrop : null
