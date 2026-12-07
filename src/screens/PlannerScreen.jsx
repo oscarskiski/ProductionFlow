@@ -6,6 +6,7 @@ import { SHIFTS, timeToMin, comparePriority, INTER_STEP_TRAVEL_MIN } from '../li
 import {
   planTrial, planWeekChain, weekDaysFor, doneByOrderStepFrom, shiftToMinutes, normaliseTrial, machineOf, isDown, operatorFor,
   spillCount, dayPeak, effDayOf, isoYearWeek, addWeeks, EMPTY_TRIAL, overtimeFor, OVERTIME_CHOICES,
+  hasOwnOvertime, dayHasPull, prevWeekColumn, nextWeekColumn, pulledByDay, pullDaysFor,
 } from '../lib/plannerEngine'
 import {
   CalendarRange, ChevronLeft, ChevronRight, Undo2, Users, FlaskConical, RotateCcw, X,
@@ -52,7 +53,10 @@ const pctTxt = (p) => `${(p * 100).toFixed(0)}%`
 const weekKeyOf = ({ year, week }) => `${year}-W${String(week).padStart(2, '0')}`
 // Overtime as a compact label: 0 → '', 30 → '+30m', 60 → '+1h', 90 → '+1.5h'.
 const otTxt = (m) => (!m ? '' : m < 60 ? `+${m}m` : `+${+(m / 60).toFixed(1)}h`)
-const otLong = (m) => (!m ? 'none' : m < 60 ? `+${m} min` : `+${+(m / 60).toFixed(1)} h`)
+const otLong = (m) => (!m ? 'none' : m < 60 ? `+${m} min` : `+${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`)
+// Automatic overtime (15-min steps): 75 → '+1h15', 60 → '+1h', 45 → '+45m'.
+const otHm = (m) => (m < 60 ? `+${m}m` : `+${Math.floor(m / 60)}h${m % 60 ? String(m % 60).padStart(2, '0') : ''}`)
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`
 const hrs = (m) => `${+(m / 60).toFixed(1)} h`
 // Minutes of a placed job that fall after the normal shift end (overtime work).
 const otWorked = (p, normalEnd) => p.segs.reduce((s, [a, b]) => s + Math.max(0, b - Math.max(a, normalEnd)), 0)
@@ -198,6 +202,14 @@ export default function PlannerScreen() {
   const orderById = useMemo(() => new Map(board.open.map((o) => [o.id, o])), [board.open])
   const effDay = useCallback((oid) => effDayOf(trial, info, oid), [trial, info])
   const colorOf = useCallback((oid) => info.get(oid)?.color || 'var(--pl-ink-3)', [info])
+  // Week-view columns: "From last week" (only cards not moved to a day),
+  // "Next week" (spill out of Friday) and the orders pulled into each day's overtime.
+  const prevCol = useMemo(() => prevWeekColumn({ board, plan, jobs }, trial), [board, plan, jobs, trial])
+  const nextCol = useMemo(() => nextWeekColumn({ plan, jobs }, trial), [plan, jobs, trial])
+  const pulledDays = useMemo(() => pulledByDay({ plan, jobs }, trial), [plan, jobs, trial])
+  const pullDays = useCallback((oid) => pullDaysFor({ plan, jobs }, oid), [plan, jobs])
+  // The same week without any pulls: where pulled work would have gone.
+  const basePlan = useMemo(() => (Object.keys(trial.pullOT).length ? planFor({ ...trial, pullOT: {} }).plan : plan), [trial, planFor, plan])
 
   // ---------- changes, undo, toasts ----------
   const showToast = useCallback((msg, withUndo = true) => {
@@ -367,15 +379,52 @@ export default function PlannerScreen() {
   }, [trial, commit, orderName])
 
   // ---- overtime (minutes after the normal shift end)
+  // `min` = minutes, or 'auto' = drop the machine's own choice (automatic
+  // overtime for pulled work, else the day's value). On a day with pulled work
+  // a machine's own choice is always stored, so an explicit "none" sticks.
   const setOvertime = useCallback((m, min) => {
     const d = dayIdx
-    const was = overtimeFor(trial, d, m)
-    if (was === min) return
+    const k = `${d}:${m}`
+    const own = hasOwnOvertime(trial, d, m)
+    const pull = dayHasPull(trial, d)
+    if (min === 'auto') {
+      if (!own) return
+      commit((s) => { delete s.overtime[k] }, `${m}: overtime on ${DAY_SHORT[d]} is automatic again.`)
+      return
+    }
+    const was = plan.days[d]?.ot?.[m] ?? overtimeFor(trial, d, m)
+    if ((own || !pull) && overtimeFor(trial, d, m) === min) return
     const dayDef = Math.max(0, Number(trial.overtimeDay[d]) || 0)
-    commit((s) => { if (min === dayDef) delete s.overtime[`${d}:${m}`]; else s.overtime[`${d}:${m}`] = min },
-      min ? `${m}: ${otLong(min)} overtime on ${DAY_SHORT[d]} (${min - was >= 0 ? '+' : '−'}${fmtDur(Math.abs(min - was))} capacity).`
+    commit((s) => { if (!pull && min === dayDef) delete s.overtime[k]; else s.overtime[k] = min },
+      min ? `${m}: ${otLong(min)} overtime on ${DAY_SHORT[d]}${min !== was ? ` (${min - was >= 0 ? '+' : '−'}${fmtDur(Math.abs(min - was))} capacity)` : ''}.`
         : `${m}: no overtime on ${DAY_SHORT[d]}${was ? ` (−${fmtDur(was)} capacity)` : ''}.`)
-  }, [dayIdx, trial, commit])
+  }, [dayIdx, trial, plan, commit])
+
+  // ---- pull an order's leftover work into a day's overtime (null = undo the pull)
+  const pullOver = useCallback((oid, d) => {
+    const cur = trial.pullOT[oid]
+    if (d == null) {
+      if (cur == null) return
+      commit((s) => { delete s.pullOT[oid] }, `${orderName(oid)}: leftover work is no longer done in ${DAY_SHORT[cur]} overtime.`)
+      return
+    }
+    if (cur === d || days[d]?.holiday) return
+    const after = normaliseTrial({ ...trial, pullOT: { ...trial.pullOT, [oid]: d } })
+    const r = planFor(after).plan.days[d]
+    const mine = (id) => jobs[id]?.order === oid
+    const n = [...r.pulled].filter(mine).length
+    const left = [...r.pullLeft].filter(mine).length
+    if (!n && !left) {
+      showToast(`${orderName(oid)} isn't running on ${DAY_SHORT[d]} yet, so there is no leftover work to do in overtime that day. Drop it on a later day, or move its start day earlier first.`, false)
+      return
+    }
+    const autoMs = Object.keys(r.autoOt || {})
+    const autoMin = autoMs.reduce((s, m) => s + r.autoOt[m], 0)
+    commit((s) => { s.pullOT[oid] = d },
+      `${orderName(oid)}: ${plural(n, 'job')} pulled into ${DAY_SHORT[d]} overtime`
+      + (left ? ` · ${left} didn't fit in overtime` : '')
+      + (autoMs.length ? ` · auto overtime ${plural(autoMs.length, 'machine')}, ${hrs(autoMin)}.` : '.'))
+  }, [trial, days, planFor, jobs, commit, orderName, showToast])
   const setOvertimeDay = useCallback((min) => {
     const d = dayIdx
     const r = plan.days[d]
@@ -447,15 +496,26 @@ export default function PlannerScreen() {
   // ---------- card drag (mouse, pen, touch) ----------
   const actionsRef = useRef({})
   useEffect(() => {
-    actionsRef.current = { moveOrder, openDay, effDay, moveCarry, carryDayOf }
-  }, [moveOrder, openDay, effDay, moveCarry, carryDayOf])
+    actionsRef.current = { moveOrder, openDay, effDay, moveCarry, carryDayOf, pullOver, pullDays }
+  }, [moveOrder, openDay, effDay, moveCarry, carryDayOf, pullOver, pullDays])
 
-  // kind 'order' moves the order's start day; kind 'carry' moves the day its
-  // leftovers from last week start (dropping on the tray does nothing then).
-  const onCardPointerDown = (e, oid, kind = 'order') => {
+  // kind 'order' moves the order's start day (or back to the tray); kind
+  // 'carry' moves the day its leftovers from last week start ('prev' = the
+  // "From last week" column = Monday again); kind 'pull' pulls the order's
+  // leftover work into a day's overtime ('next' = the "Next week" column =
+  // no longer pulled). `onTap` replaces the default click (open the day).
+  const dropOk = (kind, t, allowed) => {
+    if (t == null) return false
+    if (t === 'tray') return kind === 'order'
+    if (t === 'prev') return kind === 'carry'
+    if (t === 'next') return kind === 'pull'
+    return kind !== 'pull' || allowed.includes(Number(t))
+  }
+  const onCardPointerDown = (e, oid, kind = 'order', onTap = null) => {
     if (e.button !== 0 || e.target.closest('button, select, input')) return
     const el = e.currentTarget
     const drag = { x0: e.clientX, y0: e.clientY, moved: false, target: null }
+    const allowed = kind === 'pull' ? actionsRef.current.pullDays(oid) : []
     try { el.setPointerCapture(e.pointerId) } catch { /* old browsers */ }
     const move = (ev) => {
       const dx = ev.clientX - drag.x0, dy = ev.clientY - drag.y0
@@ -471,7 +531,7 @@ export default function PlannerScreen() {
       }
       drag.ghost.style.transform = `translate(${dx}px, ${dy}px) rotate(1.5deg)`
       let col = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('[data-pl-drop]')
-      if (kind === 'carry' && col?.dataset.plDrop === 'tray') col = null
+      if (col && !dropOk(kind, col.dataset.plDrop, allowed)) col = null
       document.querySelectorAll('.pl-drop-on').forEach((c) => c !== col && c.classList.remove('pl-drop-on'))
       col?.classList.add('pl-drop-on')
       drag.target = col ? col.dataset.plDrop : null
@@ -486,12 +546,14 @@ export default function PlannerScreen() {
       const A = actionsRef.current
       if (ev.type === 'pointercancel') return
       if (!drag.moved) {
+        if (onTap) { onTap(); return }
         const d = kind === 'carry' ? A.carryDayOf(oid) : A.effDay(oid)
         if (d != null) A.openDay(d, oid)
         return
       }
       if (drag.target == null) return
-      if (kind === 'carry') { if (drag.target !== 'tray') A.moveCarry(oid, Number(drag.target)); return }
+      if (kind === 'carry') { A.moveCarry(oid, drag.target === 'prev' ? 0 : Number(drag.target)); return }
+      if (kind === 'pull') { A.pullOver(oid, drag.target === 'next' ? null : Number(drag.target)); return }
       A.moveOrder(oid, drag.target === 'tray' ? 'tray' : Number(drag.target))
     }
     window.addEventListener('pointermove', move)
@@ -508,7 +570,8 @@ export default function PlannerScreen() {
   const isThisWeek = weekKey === weekKeyOf(isoYearWeek(today))
   const changedCount = Object.keys(trial.pins).length + Object.keys(trial.assign).length + Object.keys(trial.down).length +
     Object.values(trial.queues).reduce((s, q) => s + Object.keys(q || {}).length, 0) + Object.keys(trial.dayOps).length + Object.keys(trial.jobOps).length +
-    Object.keys(trial.carryPins).length + Object.keys(trial.holdCarry).length + Object.keys(trial.overtime).length + Object.keys(trial.overtimeDay).length
+    Object.keys(trial.carryPins).length + Object.keys(trial.holdCarry).length + Object.keys(trial.overtime).length + Object.keys(trial.overtimeDay).length +
+    Object.keys(trial.pullOT).length
 
   return (
     <>
@@ -572,14 +635,15 @@ export default function PlannerScreen() {
             <WeekBoard
               {...{ plan, days, weekDates, relevant, unplanned, trial, info, effDay, orderStatus, colorOf,
                 routes, jobs, orderName, productName, dayLabel, onCardPointerDown, openDay, resetPin, moveOrder, machineOrder,
-                carriedOrders: board.carriedOrders, prevWeek: addWeeks(yw, -1).week, nextFirstDay, jumpWeek, carryDayOf, moveCarry }}
+                carriedOrders: board.carriedOrders, prevWeek: addWeeks(yw, -1).week, nextFirstDay, jumpWeek, carryDayOf, moveCarry,
+                prevCol, nextCol, pulledDays, pullDays, pullOver, basePlan }}
             />
           ) : (
             <DayBoard
               {...{ plan, days, dayIdx, setDayIdx, weekDates, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators,
                 selOrder, selJob, setSelOrder, setSelJob, jobName, productName, orderStatus, dayLabel, effDay, pickStartDay,
                 toggleDown, setDayOp, setJobOp, placeJob, nudge, setView, prevLastDay, nextFirstDay, jumpWeek,
-                carryDayOf, moveCarry, setHold, setOvertime, setOvertimeDay }}
+                carryDayOf, moveCarry, setHold, setOvertime, setOvertimeDay, pullDays, pullOver }}
             />
           )}
 
@@ -628,6 +692,7 @@ function WeekBoard({
   plan, days, weekDates, relevant, unplanned, trial, info, effDay, orderStatus, colorOf,
   routes, jobs, orderName, productName, onCardPointerDown, openDay, resetPin, moveOrder, machineOrder,
   carriedOrders = [], prevWeek, nextFirstDay, jumpWeek, carryDayOf, moveCarry,
+  prevCol, nextCol, pulledDays, pullDays, pullOver, basePlan,
 }) {
   const byDay = [[], [], [], [], []]
   const cin = plan.carryIn || []
@@ -642,7 +707,6 @@ function WeekBoard({
   }
   for (const list of byDay) list.sort((a, b) => (info.get(a.id)?.rank ?? 0) - (info.get(b.id)?.rank ?? 0))
   const nw = plan.nextWeek
-  const nwOrders = [...new Set(nw.map((id) => jobs[id]?.order).filter(Boolean))]
   const trayOrders = unplanned.filter((o) => trial.pins[o.id] == null)
 
   const onCardKey = (e, oid) => {
@@ -669,6 +733,8 @@ function WeekBoard({
       if (d >= 0 && d <= 4) moveCarry(oid, d)
     } else if (e.key === 'Enter') openDay(carryDayOf(oid), oid)
   }
+  // A card moved onto a day lives only in that day's column; Reset (or
+  // dragging it back onto the "From last week" column / Monday) undoes it.
   const carryCard = (oid, where) => {
     const n = cin.filter((id) => jobs[id]?.order === oid).length
     const cd = carryDayOf(oid)
@@ -676,17 +742,55 @@ function WeekBoard({
     return (
       <div key={`c-${where}-${oid}`} className={`pl-card carry${where === 'day' ? ' here' : ''}`} tabIndex={0} style={{ '--c': colorOf(oid) }}
         aria-label={`${orderName(oid)}, leftover work from last week, starts ${DAY_SHORT[cd]}. Drag to another day.`}
-        title="Drag onto a day to start this leftover work that day"
+        title={where === 'day' ? 'Drag to another day, or back onto "From last week" to start it Monday again' : 'Drag onto a day to start this leftover work that day'}
         onPointerDown={(e) => onCardPointerDown(e, oid, 'carry')} onKeyDown={(e) => onCarryKey(e, oid)}>
         <div className="p"><span>{orderName(oid)}</span></div>
-        <div className="c num">{n} job{n === 1 ? '' : 's'} · {finishTxt(oid)}</div>
+        <div className="c num">{plural(n, 'job')} · {finishTxt(oid)}</div>
         <div className="row">
           {where === 'day'
             ? <span className="pl-chip pin">From last week · moved to {DAY_SHORT[cd]}</span>
-            : cd > 0 ? <span className="pl-chip pin">Held until {DAY_SHORT[cd]}</span>
-              : <span className="pl-chip">Starts Mon</span>}
+            : <span className="pl-chip">Starts Mon</span>}
           {where !== 'day' && st.cls === 'bad' && <span className="pl-chip bad">{st.text}</span>}
           {cd > 0 && <button type="button" className="pl-linkbtn" onClick={() => moveCarry(oid, 0)}>Reset</button>}
+        </div>
+      </div>
+    )
+  }
+
+  // ---- leftover work pulled into a day's overtime
+  // Where the work would have gone without the pull (for the card's label).
+  const pulledFrom = (oid, d) => {
+    const f = basePlan?.finish?.[oid]
+    if (f == null || f >= 5) return 'next week'
+    return f > d + 1 ? `${DAY_SHORT[d + 1]}–${DAY_SHORT[f]}` : DAY_SHORT[Math.min(4, d + 1)]
+  }
+  const stepPull = (oid, cur, dir) => {
+    if (dir > 0 && cur == null) return
+    const allowed = pullDays(oid)
+    const t = dir < 0 ? allowed.filter((x) => x < (cur ?? 5)).pop() : allowed.find((x) => x > cur)
+    if (t != null) pullOver(oid, t)
+    else if (dir > 0 && cur != null) pullOver(oid, null)   // past Friday = back to next week
+  }
+  const onPullKey = (e, oid, cur, onEnter) => {
+    if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault()
+      stepPull(oid, cur, e.key === 'ArrowLeft' ? -1 : 1)
+    } else if (e.key === 'Enter') onEnter()
+  }
+  const pullCard = (x, d) => {
+    const n = x.ids.length, left = x.left.length
+    return (
+      <div key={`p-${x.oid}`} className="pl-card pull" tabIndex={0} style={{ '--c': colorOf(x.oid) }}
+        aria-label={`${orderName(x.oid)}: leftover work done in ${DAY_SHORT[d]} overtime. Drag to another day, or back to next week.`}
+        title='Drag to another day, or back onto "Next week" to undo'
+        onPointerDown={(e) => onCardPointerDown(e, x.oid, 'pull', () => openDay(d, x.oid))}
+        onKeyDown={(e) => onPullKey(e, x.oid, d, () => openDay(d, x.oid))}>
+        <div className="p"><span>{orderName(x.oid)}</span></div>
+        <div className="c num">{n ? `${plural(n, 'job')} in overtime · ${fmtDur(x.workMin)}` : 'Nothing fits in overtime'}</div>
+        <div className="row">
+          <span className="pl-chip ot">Overtime · pulled from {pulledFrom(x.oid, d)}</span>
+          {left > 0 && <span className="pl-chip bad" title="Still carries on after the overtime">{left} didn&apos;t fit in overtime</span>}
+          <button type="button" className="pl-linkbtn" onClick={() => pullOver(x.oid, null)}>Reset</button>
         </div>
       </div>
     )
@@ -723,15 +827,15 @@ function WeekBoard({
     <>
       <p className="pl-hint">Each order sits on the day it starts. The app suggests a day from the factory schedule; drag a card to another day to plan it yourself. Click a day to see every machine, operator and part for that day.</p>
       <div className="pl-scroll-x">
-        <div className={`pl-week${carriedOrders.length ? ' has-prev' : ''}`}>
-          {carriedOrders.length > 0 && (
-            <section className="pl-daycol prevweek" aria-label="Work carried in from last week">
+        <div className={`pl-week${prevCol.orders.length ? ' has-prev' : ''}`}>
+          {prevCol.orders.length > 0 && (
+            <section className="pl-daycol prevweek" aria-label="Work carried in from last week" data-pl-drop="prev">
               <div className="pl-dayhead static">
                 <div className="t"><b>From last week</b>{prevWeek != null && <span className="d num">Wk {prevWeek}</span>}</div>
-                <div className="meta"><span>{cin.length} job{cin.length === 1 ? '' : 's'} carried in</span></div>
+                <div className="meta"><span>{plural(prevCol.ids.length, 'job')} carried in</span></div>
                 <div className="meta"><span>Drag a card onto a day to start it later</span></div>
               </div>
-              {carriedOrders.map((oid) => carryCard(oid, 'col'))}
+              {prevCol.orders.map((oid) => carryCard(oid, 'col'))}
             </section>
           )}
           {weekDates.map((dt, d) => {
@@ -745,6 +849,9 @@ function WeekBoard({
             const movedHere = d > 0 ? carriedOrders.filter((oid) => carryDayOf(oid) === d) : []
             const otMs = (r.mids || []).filter((m) => r.ot?.[m] > 0)
             const otMin = otMs.reduce((s, m) => s + r.ot[m], 0)
+            const autoMs = otMs.filter((m) => r.autoOt?.[m])
+            const autoMin = autoMs.reduce((s, m) => s + r.autoOt[m], 0)
+            const otNote = !autoMs.length ? '' : autoMs.length === otMs.length ? ' (auto)' : ` (${hrs(autoMin)} auto)`
             const nHeld = Object.keys(r.holdOut || {}).length
             return (
               <section key={d} className={`pl-daycol ${days[d].holiday ? 'holiday' : ''}`} data-pl-drop={d}>
@@ -763,8 +870,8 @@ function WeekBoard({
                     <div className="meta num"><span className="carried">{cinHere} job{cinHere === 1 ? '' : 's'} from last week</span></div>
                   )}
                   {otMs.length > 0 && (
-                    <span className="pl-chip ot num" title={otMs.map((m) => `${m} ${otLong(r.ot[m])}`).join('\n')}>
-                      Overtime: {otMs.length} machine{otMs.length === 1 ? '' : 's'} · {hrs(otMin)}
+                    <span className="pl-chip ot num" title={otMs.map((m) => `${m} ${otLong(r.ot[m])}${r.autoOt?.[m] ? ' (auto, for pulled work)' : ''}`).join('\n')}>
+                      Overtime: {plural(otMs.length, 'machine')} · {hrs(otMin)}{otNote}
                     </span>
                   )}
                   {downs.map((m) => <span key={m} className="pl-chip bad">{m} down</span>)}
@@ -772,23 +879,29 @@ function WeekBoard({
                 </div>
                 {movedHere.map((oid) => carryCard(oid, 'day'))}
                 {byDay[d].map(card)}
+                {(pulledDays[d] || []).map((x) => pullCard(x, d))}
                 {ghosts.map((o) => <div key={`g-${o.id}`} className="pl-ghost">Suggested here: {orderName(o.id)}</div>)}
               </section>
             )
           })}
-          <section className="pl-daycol nextweek">
+          <section className="pl-daycol nextweek" data-pl-drop="next" aria-label="Work that spills into next week">
             <div className="pl-dayhead static">
               <div className="t"><b>Next week</b></div>
-              <div className="meta"><span>{nw.length ? `${nw.length} jobs spill over` : 'Nothing spills over'}</span></div>
+              <div className="meta"><span>{nw.length ? `${plural(nw.length, 'job')} spill over` : 'Nothing spills over'}</span></div>
+              {nextCol.length > 0 && <div className="meta"><span>Drag onto a day to do it in overtime</span></div>}
             </div>
-            {nwOrders.map((oid) => {
-              const mine = nw.filter((id) => jobs[id]?.order === oid)
+            {nextCol.map(({ oid, ids, pulled }) => {
+              const open = () => jumpWeek(1, nextFirstDay ?? 0, ids[0], oid)
               return (
-                <button type="button" key={oid} className="pl-item link" style={{ '--c': colorOf(oid) }}
-                  onClick={() => jumpWeek(1, nextFirstDay ?? 0, mine[0], oid)} title="Open next week with this order selected">
+                <div key={oid} role="button" tabIndex={0} className="pl-item link drag" style={{ '--c': colorOf(oid) }}
+                  aria-label={`${orderName(oid)}, ${plural(ids.length, 'job')} spill into next week. Drag onto a day (or Alt+Left) to do it in overtime; Enter opens next week.`}
+                  title="Drag onto a day to do this work in overtime · click to open next week"
+                  onPointerDown={(e) => onCardPointerDown(e, oid, 'pull', open)}
+                  onKeyDown={(e) => onPullKey(e, oid, null, open)}>
                   <span className="p">{orderName(oid)}</span>
-                  <span className="s num">{mine.length} job{mine.length === 1 ? '' : 's'}</span>
-                </button>
+                  <span className="s num">{plural(ids.length, 'job')}</span>
+                  {pulled && <span className="pl-chip bad">Didn&apos;t fit in {DAY_SHORT[trial.pullOT[oid]]} overtime</span>}
+                </div>
               )
             })}
           </section>
@@ -824,7 +937,7 @@ function DayBoard({
   plan, days, dayIdx, setDayIdx, weekDates, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators,
   selOrder, selJob, setSelOrder, setSelJob, jobName, productName, orderStatus, dayLabel, effDay, pickStartDay,
   toggleDown, setDayOp, setJobOp, placeJob, nudge, setView, prevLastDay = 4, nextFirstDay = 0, jumpWeek,
-  carryDayOf, moveCarry, setHold, setOvertime, setOvertimeDay,
+  carryDayOf, moveCarry, setHold, setOvertime, setOvertimeDay, pullDays, pullOver,
 }) {
   const d = dayIdx
   const r = plan.days[d]
@@ -899,7 +1012,7 @@ function DayBoard({
   const panelProps = {
     r, d, plan, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators, selOrder, selJob, setSelOrder, setSelJob,
     jobName, productName, orderStatus, dayLabel, effDay, pickStartDay, setJobOp, placeJob, nudge, weekDates, prevName,
-    cinSet, carryDayOf, moveCarry, setHold, setDayIdx,
+    cinSet, carryDayOf, moveCarry, setHold, setDayIdx, pullDays, pullOver,
   }
 
   if (days[d].holiday) {
@@ -965,6 +1078,7 @@ function DayBoard({
     ticks.push(<span key="otl" className="pl-tick br ot" style={{ left: `${pct((sh.end + dayEnd) / 2)}%` }}>Overtime</span>)
   }
   const holdDay = (id) => r.holdOut?.[id]
+  const pullDay = dayHasPull(trial, d)
 
   // ---- job drag: along the row = earlier / later; onto an allowed
   // alternative machine's row = other machine. All pieces move together.
@@ -1050,6 +1164,8 @@ function DayBoard({
     const u = r.util[m] || 0
     const down = isDown(trial, d, m)
     const otM = r.ot?.[m] || 0
+    const autoM = r.autoOt?.[m] || 0
+    const ownOt = hasOwnOvertime(trial, d, m)
     const ops = opsByMachine[m] || []
     const op = trial.dayOps[`${d}:${m}`] || ops[0] || ''
     let opCtl
@@ -1073,18 +1189,22 @@ function DayBoard({
       const full = r.remIn.has(id) ? r.remIn.get(id) : j.dur
       const pcs = p.worked < j.dur - 0.01 ? `≈${Math.round(j.units * p.worked / j.dur)} of ${j.units} pcs` : `${j.units} pcs`
       const hd = holdDay(id)
-      const tail = p.partial ? (hd != null ? ` · held until ${DAY_SHORT[hd]}` : ` · continues ${nextName}`) : ''
+      const isPulled = !!r.pulled?.has(id)
+      const noFit = !!r.pullLeft?.has(id)
+      const tail = p.partial ? (noFit ? ` · didn't fit in OT, rest ${hd != null ? `held until ${DAY_SHORT[hd]}` : nextName}` : hd != null ? ` · held until ${DAY_SHORT[hd]}` : ` · continues ${nextName}`) : ''
       const carriedIn = r.carriedIn.has(id)
       const relFrom = r.releasedFrom?.[id]
       const fromTxt = relFrom == null ? `From ${prevName}` : relFrom < 0 ? 'From last week (held until today)' : `From ${DAY_SHORT[relFrom]} (held until today)`
       const dim = selOrder && j.order !== selOrder
       const cls = ['pl-job', carriedIn ? 'carried' : '', conflictIds.has(id) ? 'conflict' : '', r.moved.has(id) ? 'auto' : '',
         dim ? 'dim' : '', selJob === id ? 'sel' : ''].filter(Boolean).join(' ')
+      const otFrom = isPulled ? (p.otFrom || 0) : n   // pieces from here on are pulled overtime work
       const o = orderById.get(j.order)
       const title = `${jobName(id)} · ${o?.kwitasie_nr || ''}\n${p.segs.map((s) => `${hhmm(s[0])}–${hhmm(s[1])}`).join(' + ')} · ${pcs} · ${operatorFor(trial, opsByMachine, d, id, m) || 'No operator'}`
         + (carriedIn ? `\n${fromTxt} · ${fmtDur(full)} was left` : '')
         + (p.partial ? (hd != null ? `\nThe rest is held until ${dayLabel(hd)}` : `\nThe rest continues ${dayLabel(d + 1)}`) : '')
         + (r.ot?.[m] && p.end > sh.end ? `\nRuns into overtime (until ${hhmm(p.end)})` : '')
+        + (isPulled ? `\nPulled into overtime${noFit ? ' — the rest didn\'t fit in overtime' : ''}` : '')
         + (r.moved.has(id) ? `\nMoved here: ${machineOf(trial, j)} is down` : '')
       return p.segs.map((s, i) => (
         <Fragment key={`${id}:${i}`}>
@@ -1092,12 +1212,12 @@ function DayBoard({
             <div className={`pl-splitlink${dim ? ' dim' : ''}`} data-link={id}
               style={{ '--c': color, left: `${pct(p.segs[i - 1][1])}%`, width: `${wPct(p.segs[i - 1][1], s[0])}%` }} />
           )}
-          <div className={`${cls}${i < n - 1 || p.partial ? ' goes-on' : ''}${p.partial && i === n - 1 ? ' to-next' : ''}${i ? ' cont' : ''}`}
+          <div className={`${cls}${i < n - 1 || p.partial ? ' goes-on' : ''}${p.partial && i === n - 1 ? ' to-next' : ''}${i ? ' cont' : ''}${i >= otFrom ? ' pulled' : ''}`}
             tabIndex={i ? -1 : 0} data-job={id} data-seg={i} title={title}
             style={{ '--c': color, left: `${pct(s[0])}%`, width: `${wPct(s[0], s[1])}%` }}
             onPointerDown={(e) => onJobPointerDown(e, id)}
             onKeyDown={(e) => { if (e.key === 'Enter') { setSelJob(id); setSelOrder(j.order) } }}>
-            <div className="jt">{i || carriedIn ? '↪ ' : ''}{jobName(id)}</div>
+            <div className="jt">{i >= otFrom && <b className="otb">OT</b>}{i || carriedIn ? '↪ ' : ''}{jobName(id)}</div>
             <div className="js num">{hhmm(s[0])}–{hhmm(s[1])}{i === 0 ? ` · ${pcs}` : ''}{i === n - 1 ? tail : ''}</div>
           </div>
         </Fragment>
@@ -1129,6 +1249,7 @@ function DayBoard({
           if (r.releasedFrom?.[id] != null) how += ` · held until ${DAY_SHORT[d]}`
         } else {
           how = r.placed[id]?.partial ? `rest ${fmtDur(r.remOut.get(id))}` : 'not started'
+          if (r.pullLeft?.has(id)) how += ' · didn\'t fit in overtime'
           if (holdDay(id) != null) how += ` · held until ${DAY_SHORT[holdDay(id)]}`
         }
         return `• ${jobName(id)} — ${how}`
@@ -1161,9 +1282,15 @@ function DayBoard({
           <div className="l2">
             {opCtl}
             {!down && (
-              <select className={`pl-otsel${otM ? ' on' : ''}`} value={otM} onChange={(e) => setOvertime(m, Number(e.target.value))}
-                aria-label={`Overtime on ${m}`} title={otM ? `Overtime ${otLong(otM)} — until ${hhmm(sh.end + otM)}` : 'Overtime after the shift end'}>
-                {OVERTIME_CHOICES.map((x) => <option key={x} value={x}>{x ? otTxt(x) : 'OT'}</option>)}
+              // On a day with pulled work the machine follows "auto" until the
+              // user picks a value (incl. none) themselves.
+              <select className={`pl-otsel${otM ? ' on' : ''}${autoM ? ' auto' : ''}`} value={pullDay && !ownOt ? 'auto' : String(otM)}
+                onChange={(e) => setOvertime(m, e.target.value === 'auto' ? 'auto' : Number(e.target.value))}
+                aria-label={`Overtime on ${m}`}
+                title={autoM ? `Automatic overtime ${otLong(autoM)} for pulled work — until ${hhmm(sh.end + autoM)}. Pick a value to set it yourself.`
+                  : otM ? `Overtime ${otLong(otM)} — until ${hhmm(sh.end + otM)}` : 'Overtime after the shift end'}>
+                {pullDay && <option value="auto">{autoM ? `${otHm(autoM)} auto` : otM ? `Auto ${otTxt(otM)}` : 'Auto'}</option>}
+                {OVERTIME_CHOICES.map((x) => <option key={x} value={String(x)}>{x ? otTxt(x) : pullDay ? 'None' : 'OT'}</option>)}
               </select>
             )}
             <button type="button" className="pl-mini" onClick={() => toggleDown(m)} title={down ? 'Machine is back in action' : 'Machine is out of action today'}>{down ? 'Back' : 'Down'}</button>
@@ -1268,10 +1395,29 @@ function HoldPicker({ label, from, cur, onPick, note }) {
   )
 }
 
+// Pick the day an order's leftover work is done in overtime (pressed = current).
+function PullPicker({ oid, cur, allowed, onPick, note }) {
+  return (
+    <div>
+      <div className="lbl">Do leftover work in overtime on</div>
+      <div className="pl-daypick" role="group" aria-label="Do leftover work in overtime on">
+        {DAY_SHORT.map((s, i) => (
+          <button type="button" key={s} aria-pressed={i === cur} disabled={!allowed.includes(i) && i !== cur}
+            title={allowed.includes(i) ? `Run what would carry out of ${s} in ${s} overtime` : 'Nothing of this order runs that day'}
+            onClick={() => onPick(oid, i === cur ? null : i)}>{s}</button>
+        ))}
+      </div>
+      <div className="sub" style={{ fontSize: 11 }}>
+        {note}{cur != null && <> <button type="button" className="pl-linkbtn" onClick={() => onPick(oid, null)}>Reset</button></>}
+      </div>
+    </div>
+  )
+}
+
 function Panel({
-  r, d, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators, selOrder, selJob, setSelOrder, setSelJob,
+  r, d, plan, trial, jobs, routes, orderById, info, colorOf, opsByMachine, allOperators, selOrder, selJob, setSelOrder, setSelJob,
   jobName, productName, orderStatus, dayLabel, effDay, pickStartDay, setJobOp, placeJob, nudge, weekDates, prevName,
-  cinSet, carryDayOf, moveCarry, setHold, setDayIdx,
+  cinSet, carryDayOf, moveCarry, setHold, setDayIdx, pullDays, pullOver,
 }) {
   const flowProps = { routes, jobs, trial, colorOf, setSelJob, setSelOrder }
   const clear = <button type="button" className="pl-linkbtn" onClick={() => { setSelJob(null); setSelOrder(null) }}>Clear selection</button>
@@ -1308,6 +1454,19 @@ function Panel({
         <HoldPicker key="held" label={`Held from ${DAY_SHORT[from]} — continues on`} from={from} cur={until} onPick={(i) => setHold(oid, from, i)}
           note={`${heldIds.length} job${heldIds.length === 1 ? '' : 's'} waiting today.`} />,
       )
+    }
+    // Orders that run into a later day / next week: do that work in overtime.
+    const pd = trial.pullOT?.[oid]
+    const mine = (id) => jobs[id]?.order === oid
+    if (pd != null || plan.days.some((x) => !x.holiday && x.carry.some(mine))) {
+      let note = 'Work that would carry over runs after the normal work that day, with just enough overtime (max 3 h per machine).'
+      if (pd != null) {
+        const rp = plan.days[pd]
+        const n = [...(rp?.pulled || [])].filter(mine).length
+        const left = [...(rp?.pullLeft || [])].filter(mine).length
+        note = `${plural(n, 'job')} in ${DAY_SHORT[pd]} overtime${left ? ` · ${left} didn't fit in overtime and carr${left === 1 ? 'ies' : 'y'} on` : ''}.`
+      }
+      out.push(<PullPicker key="pull" oid={oid} cur={pd ?? null} allowed={pullDays(oid)} onPick={pullOver} note={note} />)
     }
     return out
   }
@@ -1447,6 +1606,13 @@ function Panel({
     if (!g) { g = { oid, ids: [], ...r.holdInfo[id] }; heldByOrder.push(g) }
     g.ids.push(id)
   }
+  const pullOf = (oid) => trial.pullOT?.[oid] ?? null
+  // Orders pulled into today's overtime.
+  const pulledHere = Object.keys(trial.pullOT || {}).filter((oid) => Number(trial.pullOT[oid]) === d).map((oid) => ({
+    oid,
+    ids: [...(r.pulled || [])].filter((id) => jobs[id]?.order === oid),
+    left: [...(r.pullLeft || [])].filter((id) => jobs[id]?.order === oid),
+  }))
   const chip = (id) => (
     <span key={id} role="button" tabIndex={0} style={{ '--c': colorOf(jobs[id].order) }} title="Select this job"
       onClick={() => pick(id)} onKeyDown={(e) => { if (e.key === 'Enter') pick(id) }}>
@@ -1480,12 +1646,39 @@ function Panel({
                       </select>
                     </label>
                   )}
+                  {!r.holiday && (
+                    <label className={`hold${pullOf(g.oid) != null ? ' on' : ''}`} title="Do this work in overtime instead of carrying it over">
+                      <span>Overtime on</span>
+                      <select value={pullOf(g.oid) ?? ''} aria-label={`Do ${productName(g.oid)}'s leftover work in overtime on`}
+                        onChange={(e) => pullOver(g.oid, e.target.value === '' ? null : Number(e.target.value))}>
+                        <option value="">—</option>
+                        {DAY_SHORT.map((s, i) => ((i >= d && pullDays(g.oid).includes(i)) || i === pullOf(g.oid) ? <option key={s} value={i}>{s}</option> : null))}
+                      </select>
+                    </label>
+                  )}
+                  {g.ids.some((id) => r.pullLeft?.has(id)) && <span className="pl-chip bad">didn&apos;t fit in overtime</span>}
                 </div>
                 <div className="chips">{g.ids.map(chip)}</div>
               </div>
             )
           })}
           {carryByOrder.length > 30 && <span className="pl-muted">+ {carryByOrder.length - 30} more orders</span>}
+        </div>
+      )}
+      {pulledHere.length > 0 && (
+        <div className="pl-spill pulled">
+          <h3>Pulled into overtime today</h3>
+          {pulledHere.map((g) => (
+            <div key={g.oid} className="pl-spillgrp" style={{ '--c': colorOf(g.oid) }}>
+              <div className="gh">
+                <button type="button" className="pl-linkbtn on" onClick={() => (g.ids[0] || g.left[0]) && pick(g.ids[0] || g.left[0])}>{productName(g.oid)}</button>
+                <span className="pl-muted">{g.ids.length ? `${plural(g.ids.length, 'job')} in overtime` : 'nothing fits in overtime'}</span>
+                {g.left.length > 0 && <span className="pl-chip bad">{g.left.length} didn&apos;t fit</span>}
+                <button type="button" className="pl-linkbtn" style={{ marginLeft: 'auto' }} onClick={() => pullOver(g.oid, null)}>Reset</button>
+              </div>
+              {g.ids.length > 0 && <div className="chips">{g.ids.map(chip)}</div>}
+            </div>
+          ))}
         </div>
       )}
       {heldByOrder.length > 0 && (
@@ -1511,7 +1704,7 @@ function Panel({
           <div className="lbl">Overtime</div>
           <div className="pl-oplist num">
             {otRows.map((x) => (
-              <div key={x.m}><span>{x.m}</span><span>{otLong(x.ot)} · until {hhmm(normalEnd + x.ot)}{x.used < x.ot - 0.5 ? ` · ${fmtDur(x.used)} used` : ''}</span></div>
+              <div key={x.m}><span>{x.m}</span><span>{otLong(x.ot)}{r.autoOt?.[x.m] ? <em className="otn"> auto</em> : null} · until {hhmm(normalEnd + x.ot)}{x.used < x.ot - 0.5 ? ` · ${fmtDur(x.used)} used` : ''}</span></div>
             ))}
             <div className="tot"><span>Total overtime</span><span>{hrs(otTotal)} on {otRows.length} machine{otRows.length === 1 ? '' : 's'} · {hrs(otUsed)} used</span></div>
           </div>
@@ -1782,6 +1975,19 @@ svg.pl-flow path.dim { opacity: .12; }
 .pl-card.carry { border: 1.5px dashed color-mix(in srgb, var(--c) 60%, var(--pl-line-2)); box-shadow: none; padding: 8px 9px 8px 12px; }
 .pl-card.carry .p { font-size: 12.5px; }
 .pl-card.carry.here { background: color-mix(in srgb, var(--c) 6%, var(--pl-surface)); }
+/* Leftover work pulled into overtime */
+.pl-card.pull { border: 1.5px dashed color-mix(in srgb, var(--pl-accent) 75%, transparent); box-shadow: none; padding: 8px 9px 8px 12px; background: color-mix(in srgb, var(--pl-accent) 7%, var(--pl-surface)); }
+.pl-card.pull .p { font-size: 12.5px; }
+.pl-item.link.drag { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+.pl-item.link.drag:focus-visible { outline: 2px solid var(--pl-accent); outline-offset: 2px; }
+.pl-item.link .pl-chip { justify-self: start; white-space: normal; }
+.pl-job.pulled { background: color-mix(in srgb, var(--c) 22%, color-mix(in srgb, var(--pl-accent) 14%, var(--pl-surface))); border-color: color-mix(in srgb, var(--pl-accent) 75%, transparent); border-style: dashed; }
+.pl-job .otb { display: inline-block; font-size: 8.5px; font-weight: 800; letter-spacing: .04em; color: var(--pl-surface); background: var(--pl-accent-ink); border-radius: 4px; padding: 0 3px; margin-right: 4px; line-height: 13px; vertical-align: 1px; }
+.pl-spill.pulled { background: color-mix(in srgb, var(--pl-accent) 8%, var(--pl-surface)); border-color: color-mix(in srgb, var(--pl-accent) 55%, transparent); }
+.pl-spill.pulled h3 { color: var(--pl-accent-ink); }
+.pl-spillgrp .hold + .hold { margin-left: 0; }
+.pl-spillgrp .hold.on { color: var(--pl-accent-ink); font-weight: 600; }
+.pl-rowhead .pl-otsel.auto { border-style: dashed; }
 .pl-card-flat { background: var(--pl-surface); border: 1px solid var(--pl-line); border-radius: 14px; padding: 14px 16px; box-shadow: var(--pl-shadow); font-size: 13px; color: var(--pl-ink-2); }
 
 /* Panel */
