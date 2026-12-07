@@ -415,7 +415,16 @@ export default function PlannerScreen() {
     const n = [...r.pulled].filter(mine).length
     const left = [...r.pullLeft].filter(mine).length
     if (!n && !left) {
-      showToast(`${orderName(oid)} isn't running on ${DAY_SHORT[d]} yet, so there is no leftover work to do in overtime that day. Drop it on a later day, or move its start day earlier first.`, false)
+      // Dropped on a day before the order starts: start the whole order that
+      // day instead, in normal hours, using the free time there.
+      const start = effDay(oid)
+      if (start != null && d < start) {
+        const sugg = info.get(oid)?.suggested ?? null
+        commit((s) => { if (sugg === d) delete s.pins[oid]; else s.pins[oid] = d; delete s.pullOT[oid] },
+          `${orderName(oid)} now starts ${DAY_SHORT[d]} instead of ${DAY_SHORT[start]}, in normal hours.`)
+        return
+      }
+      showToast(`${orderName(oid)} has no leftover work on ${DAY_SHORT[d]}.`, false)
       return
     }
     const autoMs = Object.keys(r.autoOt || {})
@@ -424,7 +433,7 @@ export default function PlannerScreen() {
       `${orderName(oid)}: ${plural(n, 'job')} pulled into ${DAY_SHORT[d]} overtime`
       + (left ? ` · ${left} didn't fit in overtime` : '')
       + (autoMs.length ? ` · auto overtime ${plural(autoMs.length, 'machine')}, ${hrs(autoMin)}.` : '.'))
-  }, [trial, days, planFor, jobs, commit, orderName, showToast])
+  }, [trial, days, planFor, jobs, commit, orderName, showToast, effDay, info])
   const setOvertimeDay = useCallback((min) => {
     const d = dayIdx
     const r = plan.days[d]
@@ -888,7 +897,7 @@ function WeekBoard({
             <div className="pl-dayhead static">
               <div className="t"><b>Next week</b></div>
               <div className="meta"><span>{nw.length ? `${plural(nw.length, 'job')} spill over` : 'Nothing spills over'}</span></div>
-              {nextCol.length > 0 && <div className="meta"><span>Drag onto a day to do it in overtime</span></div>}
+              {nextCol.length > 0 && <div className="meta"><span>Drag onto a day: before it starts = start it earlier; a day it runs = overtime</span></div>}
             </div>
             {nextCol.map(({ oid, ids, pulled }) => {
               const open = () => jumpWeek(1, nextFirstDay ?? 0, ids[0], oid)
