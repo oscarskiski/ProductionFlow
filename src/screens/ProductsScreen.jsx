@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import Sidebar from '../components/Sidebar'
 import TopbarActions from '../components/TopbarActions'
@@ -9,6 +9,11 @@ import { createFolder, updateFolder, deleteFolder, moveProductToFolder } from '.
 import { createProductWithParts, updateProductWithParts, deleteProduct } from '../lib/saveProduct'
 import { removeAbbreviation, mergeStubIntoProduct } from '../lib/reconcile'
 import { isActiveDept } from '../lib/departments'
+import { forget, recall, remember, useRemembered } from '../lib/screenMemory'
+
+// True while the page is putting you back where you were; the edit form then
+// leaves the scroll position alone instead of jumping to itself.
+let restoringScroll = false
 import {
   Hammer, Truck, Grid, Search, ChevronRight, X, Factory, Trash2, Box,
   Folder, FolderPlus, Plus, Minus, Save, FolderOpen, Edit2,
@@ -312,6 +317,7 @@ html, body { margin:0; padding:0; min-height: 100vh; font-family: 'Inter', -appl
 .reset-link { background: transparent; border: 0; color: var(--ink-3); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; padding: 8px 14px; }
 .reset-link:hover { color: var(--ink); }
 .form-error { margin-top: 14px; padding: 11px 14px; background: var(--red-soft); border: 1px solid rgba(210,83,58,0.25); border-radius: 12px; font-size: 13px; color: var(--red); font-weight: 500; }
+.draft-note { margin-bottom: 14px; padding: 9px 14px; background: var(--amber-soft); border: 1px solid rgba(232,154,60,0.3); border-radius: 12px; font-size: 12.5px; color: var(--amber); font-weight: 600; }
 
 /* Danger zone — destructive action at the bottom of the edit form */
 .danger-zone { margin-top: 12px; padding-top: 14px; border-top: 1px solid var(--hairline); display: flex; align-items: center; justify-content: space-between; gap: 14px; }
@@ -527,7 +533,14 @@ function ProductCard({
   product, parts, stepsByPart,
   canModify, folders, onMoveFolder, onStartEdit,
 }) {
-  const [open, setOpen] = useState(false)
+  // An expanded product stays expanded when you come back to the page.
+  const memKey = `products.card.${product.id}`
+  const [open, setOpenRaw] = useState(() => !!recall(memKey, false))
+  const setOpen = (v) => setOpenRaw((prev) => {
+    const next = typeof v === 'function' ? v(prev) : v
+    if (next) remember(memKey, true); else forget(memKey)
+    return next
+  })
   const { deptsByCode, machineByName } = useAppData()
   const stepCount = parts.reduce((s, pt) => s + (stepsByPart.get(pt.id)?.length || 0), 0)
   const extraAbbr = (product.abbreviations || []).filter((a) => a !== product.code)
@@ -759,26 +772,31 @@ function ProductForm({
   refresh,
 }) {
   const isEdit = mode === 'edit'
-  const [open, setOpen] = useState(isEdit)
+  // Unsaved edits survive a visit to another page: they are kept under this
+  // key until Save or Cancel (see the effect below the state).
+  const draftKey = `products.draft.${isEdit ? product?.id : 'new'}`
+  const [draft] = useState(() => recall(draftKey, null))
+  const [open, setOpen] = useState(isEdit || !!draft)
   const formRef = useRef(null)
   // Scroll the form into view the first time it mounts in edit mode — the
   // big win when you deep-link from the parts-map modal's "Open in Products"
   // button in a folder with hundreds of products. Harmless when the user
   // clicked Edit on a card they were already looking at.
   useEffect(() => {
-    if (!isEdit) return
+    if (!isEdit || restoringScroll) return   // coming back: the page restores its own scroll
     const id = requestAnimationFrame(() => {
       formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
     })
     return () => cancelAnimationFrame(id)
   }, [isEdit])
-  const [name, setName] = useState(product?.description || '')
-  const [abbrStr, setAbbrStr] = useState(() => {
+  const initialAbbr = () => {
     if (!product) return ''
     const abbrs = product.abbreviations || []
     return abbrs.length > 0 ? abbrs.join(', ') : (product.code || '')
-  })
-  const [priority, setPriority] = useState(product?.default_priority ?? 5)
+  }
+  const [name, setName] = useState(draft?.name ?? (product?.description || ''))
+  const [abbrStr, setAbbrStr] = useState(() => draft?.abbrStr ?? initialAbbr())
+  const [priority, setPriority] = useState(draft?.priority ?? (product?.default_priority ?? 5))
   // `department` is the dispatch-only single-dept dropdown value (a dispatch-
   // only product has no parts and so no tabs to derive a dept from). For
   // multi-dept products the top-level products.department is set on save from
@@ -789,9 +807,9 @@ function ProductForm({
   const productDept = product?.department && !isActiveDept(product.department) && product.department !== 'other'
     ? 'steel'
     : product?.department
-  const [department, setDepartment] = useState(productDept || defaultDept)
-  const [folderId, setFolderId] = useState(product?.folder_id || '')
-  const [dispatchOnly, setDispatchOnly] = useState(!!product?.is_dispatch_only)
+  const [department, setDepartment] = useState(draft?.department ?? (productDept || defaultDept))
+  const [folderId, setFolderId] = useState(draft?.folderId ?? (product?.folder_id || ''))
+  const [dispatchOnly, setDispatchOnly] = useState(draft?.dispatchOnly ?? !!product?.is_dispatch_only)
   // Department tabs the user has opened on this product. In create mode start
   // with the Products page's current tab so the first part lands in the right
   // bucket; in edit mode derive from the existing parts' departments.
@@ -806,16 +824,29 @@ function ProductForm({
     }
     return defaultDept ? [defaultDept] : []
   }
-  const [deptTabs, setDeptTabs] = useState(seedTabs)
+  const initialParts = () => (partsInit && partsInit.length > 0 ? partsInit : [emptyPart(defaultDept || null)])
+  const [deptTabs, setDeptTabs] = useState(() => draft?.deptTabs ?? seedTabs())
   const [activeDept, setActiveDept] = useState(() => {
+    if (draft && 'activeDept' in draft) return draft.activeDept
     const seeded = seedTabs()
     return seeded[0] || defaultDept || null
   })
   const [deptPickerOpen, setDeptPickerOpen] = useState(false)
-  const [parts, setParts] = useState(() => {
-    if (partsInit && partsInit.length > 0) return partsInit
-    return [emptyPart(defaultDept || null)]
-  })
+  const [parts, setParts] = useState(() => draft?.parts ?? initialParts())
+
+  // Keep the edits while they differ from what was loaded; drop them once
+  // they match again (e.g. after Save resets the form).
+  const [pristine] = useState(() => JSON.stringify({
+    name: product?.description || '', abbrStr: initialAbbr(), priority: product?.default_priority ?? 5,
+    department: productDept || defaultDept, folderId: product?.folder_id || '', dispatchOnly: !!product?.is_dispatch_only,
+    deptTabs: seedTabs(), activeDept: seedTabs()[0] || defaultDept || null, parts: initialParts(),
+  }))
+  useEffect(() => {
+    const cur = { name, abbrStr, priority, department, folderId, dispatchOnly, deptTabs, activeDept, parts }
+    if (JSON.stringify(cur) === pristine) forget(draftKey)
+    else remember(draftKey, cur)
+  }, [name, abbrStr, priority, department, folderId, dispatchOnly, deptTabs, activeDept, parts, pristine, draftKey])
+  const cancelEdit = () => { forget(draftKey); onCancel?.() }
   const [saving, setSaving] = useState(false)
   const [errorMsg, setErrorMsg] = useState(null)
 
@@ -1315,6 +1346,7 @@ function ProductForm({
         }
       }
 
+      forget(draftKey)
       if (isEdit) {
         await onSaved?.(result)
         onCancel?.()
@@ -1393,7 +1425,7 @@ function ProductForm({
             </select>
           </div>
           {isEdit && (
-            <button type="button" className="ibtn" onClick={onCancel} title="Cancel edit">
+            <button type="button" className="ibtn" onClick={cancelEdit} title="Cancel edit">
               <X size={13} className="ic" /> Cancel
             </button>
           )}
@@ -1401,6 +1433,11 @@ function ProductForm({
       </div>
       {open && (
         <div className="card-body">
+          {draft && (
+            <div className="draft-note">
+              Your unsaved changes from before were kept. Save to keep them, or {isEdit ? 'Cancel' : 'Reset'} to throw them away.
+            </div>
+          )}
           {/* Top row: Name + Abbreviations + Priority on one line. The old
               Department dropdown is gone for multi-dept products — tabs below
               own that responsibility. Dispatch-only products keep a single-
@@ -1955,7 +1992,7 @@ function ProductForm({
               <Save size={15} /> {saving ? 'Saving…' : (isEdit ? 'Save Changes' : 'Save Product')}
             </button>
             {isEdit ? (
-              <button type="button" className="reset-link" onClick={onCancel} disabled={saving}>Cancel</button>
+              <button type="button" className="reset-link" onClick={cancelEdit} disabled={saving}>Cancel</button>
             ) : (
               <button type="button" className="reset-link" onClick={reset} disabled={saving}>Reset</button>
             )}
@@ -2121,9 +2158,12 @@ function FolderAccordion({
   // Also auto-open whenever a search query is active so matching products
   // aren't hidden inside collapsed accordions.
   const containsEditing = !!editingId && products.some((p) => p.id === editingId)
-  const [open, setOpen] = useState(defaultOpen || containsEditing || searchActive)
+  // Which folders you had open is remembered between page visits.
+  const memKey = `products.folder.${title}`
+  const [open, setOpenRaw] = useState(() => recall(memKey, null) ?? (defaultOpen || containsEditing || searchActive))
+  const setOpen = (v) => setOpenRaw((prev) => { const next = typeof v === 'function' ? v(prev) : v; remember(memKey, next); return next })
   useEffect(() => {
-    if (containsEditing || searchActive) setOpen(true)
+    if (containsEditing || searchActive) setOpenRaw(true)
   }, [containsEditing, searchActive])
   return (
     <div className={`folder-acc ${open ? 'open' : ''}`}>
@@ -2190,9 +2230,37 @@ export default function ProductsScreen() {
   } = useAppData()
   const { confirm, dialog: confirmDialog } = useConfirm()
   const canModify = canEdit()
-  const [dept, setDept] = useState('steel')
-  const [query, setQuery] = useState('')
-  const [editingId, setEditingId] = useState(null)
+  // Remembered while you visit other pages, so you come back to the same spot.
+  const [dept, setDept] = useRemembered('products.dept', 'steel')
+  const [query, setQuery] = useRemembered('products.query', '')
+  const [editingId, setEditingId] = useRemembered('products.editingId', null)
+
+  // Scroll position: saved as you scroll, put back when you return.
+  useLayoutEffect(() => {
+    const saved = recall('products.scroll', 0)
+    let frame = 0
+    if (saved > 0) {
+      restoringScroll = true
+      // Folders and the open product render in the first frames; retry until
+      // the page is tall enough to reach the saved position.
+      let tries = 0
+      const go = () => {
+        window.scrollTo(0, saved)
+        if (Math.abs(window.scrollY - saved) > 2 && tries++ < 20) frame = requestAnimationFrame(go)
+        else setTimeout(() => { restoringScroll = false }, 400)   // after the open form's own mount effect
+      }
+      go()
+    }
+    let t = 0
+    const onScroll = () => { clearTimeout(t); t = setTimeout(() => remember('products.scroll', window.scrollY), 120) }
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      cancelAnimationFrame(frame)
+      clearTimeout(t)
+      window.removeEventListener('scroll', onScroll)
+      restoringScroll = false
+    }
+  }, [])
 
   // Deep-link: if we arrived from the PartsMapModal's "Open in Products"
   // button, navigation state carries the product id. Switch to its dept tab
@@ -2208,7 +2276,7 @@ export default function ProductsScreen() {
     setEditingId(editId)
     // Clear the state so a refresh/back doesn't keep re-triggering it.
     navigate(location.pathname, { replace: true, state: null })
-  }, [location, products, navigate])
+  }, [location, products, navigate, setDept, setEditingId])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
