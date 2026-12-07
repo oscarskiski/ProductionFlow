@@ -17,8 +17,8 @@ import { deleteOrders } from '../lib/orders'
 import { canEdit, getCurrentUser } from '../lib/auth'
 import { useAppData } from '../store/AppDataContext'
 import {
-  applyColumnFilters, applyQuickFilters, columnByKey, computeRankUpdates, dayName, deptText,
-  distinctValues, formatDate, formatPrice, isLate, isShipped, isoWeekOf, matchesSearch, nextSort,
+  applyColumnFilters, applyQuickFilters, applyTextFilters, TEXT_OPS, columnByKey, computeRankUpdates, dayName, deptText,
+  distinctValues, filterKeyOf, formatDate, formatPrice, isLate, isShipped, isoWeekOf, matchesSearch, nextSort,
   sortPriority, sortRows, statusChips, todayISO, visibleColumns,
 } from '../lib/orderGrid'
 
@@ -32,7 +32,7 @@ import {
 const VIEW_KEY = 'pf.priority.view'
 const stateKey = (userId) => `pf.priorityGrid.v1:${userId || 'anon'}`
 const EMPTY_QUICK = { thisWeek: false, late: false, noRouting: false, sendWeek: null }
-const DEFAULT_STATE = { filters: {}, sort: null, search: '', quick: EMPTY_QUICK, showShipped: false }
+const DEFAULT_STATE = { filters: {}, textFilters: {}, sort: null, search: '', quick: EMPTY_QUICK, showShipped: false }
 
 function readJSON(key) {
   try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : null } catch { return null }
@@ -45,6 +45,7 @@ function loadGridState(userId) {
   if (!s || typeof s !== 'object') return DEFAULT_STATE
   return {
     filters: s.filters && typeof s.filters === 'object' ? s.filters : {},
+    textFilters: s.textFilters && typeof s.textFilters === 'object' ? s.textFilters : {},
     sort: s.sort && columnByKey.has(s.sort.key) ? s.sort : null,
     search: typeof s.search === 'string' ? s.search : '',
     quick: { ...EMPTY_QUICK, ...(s.quick || {}) },
@@ -180,6 +181,19 @@ html, body {
 .pg-table td.code { font-weight: 600; }
 .pg-table td.qty { font-weight: 700; color: var(--amber); text-align: right; }
 .pg-table td.cbx-cell, .pg-table th.cbx-cell { width: 30px; padding: 0 0 0 10px; }
+/* Grid lines between columns and rows (same 1px hairline as the row lines) */
+.pg-table tbody td, .pg-table thead th { border-right: 1px solid var(--hairline); }
+.pg-table tbody td:last-child, .pg-table thead th:last-child { border-right: 0; }
+.pg-table thead th { border-bottom-color: var(--hairline-2); }
+/* "Contains" text filter (header menu + right-click menu) */
+.pg-pop .ptext { display: flex; align-items: center; gap: 4px; }
+.pg-pop .ptext select { font: inherit; font-size: 12px; border: 1px solid var(--hairline-2); border-radius: 8px; padding: 4px 4px; background: var(--surface); color: var(--ink); }
+.pg-pop .ptext input { flex: 1; min-width: 0; font: inherit; font-size: 12.5px; border: 1px solid var(--hairline-2); border-radius: 8px; padding: 5px 8px; background: var(--surface); color: var(--ink); outline: none; }
+.pg-pop .ptext input:focus { border-color: var(--navy); }
+.pg-pop .ptext button { appearance: none; border: 0; background: var(--navy); color: #fff; font: inherit; font-size: 12px; font-weight: 600; border-radius: 8px; padding: 5px 10px; cursor: pointer; }
+.pg-pop .ptext button.clr { background: none; color: var(--ink-3); padding: 4px; }
+.pg-cellmenu { width: 280px; }
+.pg-cellmenu .cm-head { font-size: 10px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); padding: 2px 8px 0; }
 .pg-rank { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-3); font-weight: 600; font-size: 11.5px; min-width: 44px; }
 .pg-rank .grip { opacity: 0.45; }
 .pg-rank.manual { color: var(--navy); }
@@ -278,9 +292,11 @@ tr:hover .pg-rank .grip { opacity: 0.9; }
 
 // ---------- filter popover ----------
 
-function FilterPopover({ col, values, selected, sort, anchor, onSort, onApply, onClose }) {
+function FilterPopover({ col, values, selected, sort, anchor, textFilter, onText, onSort, onApply, onClose }) {
   const ref = useRef(null)
   const [q, setQ] = useState('')
+  const [txt, setTxt] = useState(textFilter?.text || '')
+  const [op, setOp] = useState(textFilter?.op || 'contains')
   const [checked, setChecked] = useState(() => new Set(selected ?? values.map((v) => v.value)))
 
   useEffect(() => {
@@ -334,6 +350,16 @@ function FilterPopover({ col, values, selected, sort, anchor, onSort, onApply, o
         <ArrowDown size={13} className="ic" /> Sort {isNum ? 'largest → smallest' : 'Z → A'}
       </button>
       <hr />
+      <div className="ptext" title="Show rows whose text in this column contains a word, e.g. booth">
+        <select value={op} onChange={(e) => setOp(e.target.value)} aria-label="Text filter type">
+          {Object.entries(TEXT_OPS).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+        </select>
+        <input value={txt} onChange={(e) => setTxt(e.target.value)} placeholder="e.g. booth"
+          onKeyDown={(e) => { if (e.key === 'Enter') onText({ op, text: txt }) }} aria-label={`${col.label} ${TEXT_OPS[op]}`} />
+        <button type="button" onClick={() => onText({ op, text: txt })}>Apply</button>
+        {textFilter && <button type="button" className="clr" onClick={() => onText(null)} aria-label="Remove text filter"><X size={12} /></button>}
+      </div>
+      <hr />
       <div className="psearch">
         <Search size={13} className="ic" style={{ color: 'var(--ink-3)' }} />
         <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search values…"
@@ -362,30 +388,77 @@ function FilterPopover({ col, values, selected, sort, anchor, onSort, onApply, o
   )
 }
 
+// ---------- right-click menu on a cell ----------
+// Filter by what you clicked: only this value, hide it, or a "contains" word
+// (pre-filled with the cell text, e.g. edit "KFC Booth Seating 1100" to "booth").
+
+function CellMenu({ menu, col, hasFilter, onOnly, onHide, onText, onClear, onClose }) {
+  const ref = useRef(null)
+  const [mode, setMode] = useState(null)   // null | 'contains' | 'notContains'
+  const [txt, setTxt] = useState(menu.text)
+  useEffect(() => {
+    const onDown = (e) => { if (ref.current && !ref.current.contains(e.target)) onClose() }
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); onClose() } }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey, true)
+    }
+  }, [onClose])
+  const left = Math.max(8, Math.min(menu.x, window.innerWidth - 290))
+  const top = Math.max(8, Math.min(menu.y, window.innerHeight - 240))
+  const shown = menu.text === '' ? '(Blanks)' : menu.text
+  const short = shown.length > 32 ? `${shown.slice(0, 30)}…` : shown
+  return (
+    <div className="pg-pop pg-cellmenu" ref={ref} style={{ left, top }} role="menu" aria-label={`Filter ${col.label}`}>
+      <div className="cm-head">{col.label}</div>
+      {!mode ? (
+        <>
+          <button type="button" className="sortbtn" onClick={onOnly}><Check size={13} className="ic" /> Only “{short}”</button>
+          {menu.text !== '' && <button type="button" className="sortbtn" onClick={() => setMode('contains')}><Search size={13} className="ic" /> Contains…</button>}
+          {menu.text !== '' && <button type="button" className="sortbtn" onClick={() => setMode('notContains')}><X size={13} className="ic" /> Doesn&apos;t contain…</button>}
+          <button type="button" className="sortbtn" onClick={onHide}><X size={13} className="ic" /> Hide “{short}”</button>
+          {hasFilter && <><hr /><button type="button" className="sortbtn" onClick={onClear}>Clear {col.label} filter</button></>}
+        </>
+      ) : (
+        <div className="ptext">
+          <select value={mode} onChange={(e) => setMode(e.target.value)} aria-label="Text filter type">
+            {Object.entries(TEXT_OPS).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+          </select>
+          <input autoFocus value={txt} onChange={(e) => setTxt(e.target.value)} onFocus={(e) => e.target.select()}
+            onKeyDown={(e) => { if (e.key === 'Enter') onText({ op: mode, text: txt }) }} aria-label={`${col.label} ${TEXT_OPS[mode]}`} />
+          <button type="button" onClick={() => onText({ op: mode, text: txt })}>Apply</button>
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ---------- row ----------
 
 function Cell({ col, o, ctx }) {
   const k = col.key
   if (k === 'cr') {
-    return <td><span className={`pg-cr ${o.cr_band || 'unknown'}`} title={crReason(o) || `CR ${o.cr?.toFixed(2)}`}>{col.text(o, ctx)}</span></td>
+    return <td data-col={k}><span className={`pg-cr ${o.cr_band || 'unknown'}`} title={crReason(o) || `CR ${o.cr?.toFixed(2)}`}>{col.text(o, ctx)}</span></td>
   }
   if (k === 'status') {
     const chips = statusChips(o, ctx)
-    return <td><span className="pg-st">{chips.map((c) => <span key={c.key} className={c.key}>{c.label}</span>)}</span></td>
+    return <td data-col={k}><span className="pg-st">{chips.map((c) => <span key={c.key} className={c.key}>{c.label}</span>)}</span></td>
   }
-  if (k === 'qty') return <td className="qty">{o.qty}</td>
-  if (k === 'customer_code') return <td title={o.customer_name || ''}>{o.customer_code}</td>
-  if (k === 'product_code') return <td className="code clip" title={o.original_item_code && o.original_item_code !== o.product_code ? `Access item: ${o.original_item_code}` : o.product_code}>{o.product_code}</td>
-  if (k === 'product_name') return <td className="muted clip wide" title={o.product_name}>{o.product_name}</td>
-  if (k === 'notes') return <td className="muted clip" title={o.notes || ''}>{o.notes}</td>
-  if (k === 'group' || k === 'dept') return <td className="muted">{col.text(o, ctx)}</td>
+  if (k === 'qty') return <td data-col={k} className="qty">{o.qty}</td>
+  if (k === 'customer_code') return <td data-col={k} title={o.customer_name || ''}>{o.customer_code}</td>
+  if (k === 'product_code') return <td data-col={k} className="code clip" title={o.original_item_code && o.original_item_code !== o.product_code ? `Access item: ${o.original_item_code}` : o.product_code}>{o.product_code}</td>
+  if (k === 'product_name') return <td data-col={k} className="muted clip wide" title={o.product_name}>{o.product_name}</td>
+  if (k === 'notes') return <td data-col={k} className="muted clip" title={o.notes || ''}>{o.notes}</td>
+  if (k === 'group' || k === 'dept') return <td data-col={k} className="muted">{col.text(o, ctx)}</td>
   const cls = col.type === 'num' && k !== 'prod_day' && k !== 'send_day' ? 'num' : ''
-  return <td className={cls}>{col.text(o, ctx)}</td>
+  return <td data-col={k} className={cls}>{col.text(o, ctx)}</td>
 }
 
 const Row = memo(function Row({
   o, rank, cols, ctx, late, selected, checked, showCheck, draggable, dragging, dropPos,
-  onClickRow, onDoubleRow, onCheck, onDragStart, onDragOver, onDrop, onDragEnd,
+  onClickRow, onDoubleRow, onCheck, onDragStart, onDragOver, onDrop, onDragEnd, onCellMenu,
 }) {
   const cls = [
     late ? 'late' : '', isShipped(o) ? 'shipped' : '', selected ? 'sel' : '',
@@ -398,11 +471,12 @@ const Row = memo(function Row({
       draggable={draggable || undefined}
       onClick={(e) => onClickRow(o.id, e)}
       onDoubleClick={() => onDoubleRow(o)}
+      onContextMenu={(e) => onCellMenu(e, o)}
       onDragStart={draggable ? (e) => onDragStart(e, o.id) : undefined}
       onDragOver={draggable ? (e) => onDragOver(e, o.id) : undefined}
       onDrop={draggable ? (e) => onDrop(e, o.id) : undefined}
       onDragEnd={draggable ? onDragEnd : undefined}
-      title="Click for details · double-click for the parts map"
+      title="Click for details · double-click for the parts map · right-click a cell to filter by it"
     >
       {showCheck && (
         <td className="cbx-cell">
@@ -540,7 +614,7 @@ function PriorityGrid({ onClassic }) {
 
   // ----- persisted filter / sort state -----
   const [grid, setGrid] = useState(() => loadGridState(user?.id))
-  const { filters, sort, search, quick, showShipped } = grid
+  const { filters, textFilters, sort, search, quick, showShipped } = grid
   useEffect(() => { writeJSON(stateKey(user?.id), grid) }, [grid, user?.id])
   const patchGrid = useCallback((patch) => setGrid((g) => ({ ...g, ...(typeof patch === 'function' ? patch(g) : patch) })), [])
 
@@ -590,23 +664,29 @@ function PriorityGrid({ onClassic }) {
     Object.entries(filters).forEach(([k, v]) => { if (colKeys.has(k) && Array.isArray(v)) out[k] = v })
     return out
   }, [filters, colKeys])
+  const activeText = useMemo(() => {
+    const out = {}
+    Object.entries(textFilters || {}).forEach(([k, f]) => { if (colKeys.has(k) && f && String(f.text || '').trim()) out[k] = f })
+    return out
+  }, [textFilters, colKeys])
   const preColumn = useMemo(() => {
     const q = applyQuickFilters(baseRows, quick, { today })
     return search.trim() ? q.filter((o) => matchesSearch(o, search)) : q
   }, [baseRows, quick, search, today])
-  const filtered = useMemo(() => applyColumnFilters(preColumn, activeFilters, ctx), [preColumn, activeFilters, ctx])
+  const filtered = useMemo(() => applyTextFilters(applyColumnFilters(preColumn, activeFilters, ctx), activeText, ctx), [preColumn, activeFilters, activeText, ctx])
   const effSort = sort && colKeys.has(sort.key) ? sort : null
   const rows = useMemo(() => sortRows(filtered, effSort, ctx), [filtered, effSort, ctx])
   const totalPcs = useMemo(() => rows.reduce((s, o) => s + (o.qty || 0), 0), [rows])
   const canDrag = mayEdit && !effSort
   const selectedOrder = useMemo(() => (selectedId ? enrichedOrders.find((o) => o.id === selectedId) || null : null), [enrichedOrders, selectedId])
-  const anyFilter = Object.keys(activeFilters).length > 0 || !!search.trim() || quick.thisWeek || quick.late || quick.noRouting || quick.sendWeek != null
+  const anyFilter = Object.keys(activeFilters).length > 0 || Object.keys(activeText).length > 0 || !!search.trim() || quick.thisWeek || quick.late || quick.noRouting || quick.sendWeek != null
 
   const popoverCol = popover ? columnByKey.get(popover.key) : null
   const popoverValues = useMemo(() => {
     if (!popoverCol) return []
-    return distinctValues(applyColumnFilters(preColumn, activeFilters, ctx, popoverCol.key), popoverCol, ctx)
-  }, [popoverCol, preColumn, activeFilters, ctx])
+    const others = applyTextFilters(applyColumnFilters(preColumn, activeFilters, ctx, popoverCol.key), activeText, ctx, popoverCol.key)
+    return distinctValues(others, popoverCol, ctx)
+  }, [popoverCol, preColumn, activeFilters, activeText, ctx])
 
   // ----- handlers -----
   const setColumnFilter = (key, values) => patchGrid((g) => {
@@ -614,11 +694,35 @@ function PriorityGrid({ onClassic }) {
     if (values == null) delete next[key]; else next[key] = values
     return { filters: next }
   })
-  const clearAll = () => patchGrid({ filters: {}, search: '', quick: EMPTY_QUICK })
+  // "contains booth" — null / empty text removes the column's text filter.
+  const setTextFilter = (key, f) => patchGrid((g) => {
+    const next = { ...(g.textFilters || {}) }
+    if (!f || !String(f.text || '').trim()) delete next[key]
+    else next[key] = { op: f.op === 'notContains' ? 'notContains' : 'contains', text: String(f.text).trim() }
+    return { textFilters: next }
+  })
+  const clearAll = () => patchGrid({ filters: {}, textFilters: {}, search: '', quick: EMPTY_QUICK })
   const toggleQuick = (k) => patchGrid((g) => ({ quick: { ...g.quick, [k]: !g.quick[k] } }))
 
   const onClickRow = useCallback((id) => { setSelectedId(id); setPanelOpen(true) }, [])
   const onDoubleRow = useCallback((o) => { if (o?.product_code) setViewingPartsCode(o.product_code) }, [])
+  // Right-click a cell → filter by it (only / hide / contains).
+  const [cellMenu, setCellMenu] = useState(null)   // { x, y, key, text, fkey }
+  const onCellMenu = useCallback((e, o) => {
+    const td = e.target.closest?.('td[data-col]')
+    const col = td && columnByKey.get(td.dataset.col)
+    if (!col) return
+    e.preventDefault()
+    setPopover(null)
+    setCellMenu({ x: e.clientX, y: e.clientY, key: col.key, text: col.text(o, ctx) || '', fkey: filterKeyOf(col, o, ctx) })
+  }, [ctx])
+  const cellMenuCol = cellMenu ? columnByKey.get(cellMenu.key) : null
+  const hideValue = (key, fkey) => {
+    const col = columnByKey.get(key)
+    const base = activeFilters[key]
+      ?? distinctValues(applyTextFilters(applyColumnFilters(preColumn, activeFilters, ctx, key), activeText, ctx, key), col, ctx).map((v) => v.value)
+    setColumnFilter(key, base.filter((v) => v !== fkey))
+  }
   const onCheck = useCallback((id) => setChecked((prev) => {
     const next = new Set(prev)
     if (next.has(id)) next.delete(id); else next.add(id)
@@ -857,6 +961,12 @@ function PriorityGrid({ onClassic }) {
                       <button type="button" onClick={() => setColumnFilter(k, null)} aria-label={`Remove ${k} filter`}><X size={12} /></button>
                     </span>
                   ))}
+                  {Object.entries(activeText).map(([k, f]) => (
+                    <span key={`t-${k}`} className="pg-fchip">
+                      <span>{columnByKey.get(k)?.label} {TEXT_OPS[f.op] || 'contains'} “{f.text}”</span>
+                      <button type="button" onClick={() => setTextFilter(k, null)} aria-label={`Remove ${k} text filter`}><X size={12} /></button>
+                    </span>
+                  ))}
                   <button type="button" className="pg-clear" onClick={clearAll}>Clear all filters</button>
                 </div>
               )}
@@ -896,7 +1006,7 @@ function PriorityGrid({ onClassic }) {
                       </th>
                       {cols.map((c) => {
                         const sorted = effSort?.key === c.key
-                        const filteredOn = !!activeFilters[c.key]
+                        const filteredOn = !!activeFilters[c.key] || !!activeText[c.key]
                         return (
                           <th key={c.key} title={c.title || c.label}>
                             <div className={`pg-th ${sorted ? 'sorted' : ''} ${c.type === 'num' && c.key !== 'prod_day' && c.key !== 'send_day' ? 'num' : ''}`}>
@@ -944,6 +1054,7 @@ function PriorityGrid({ onClassic }) {
                         onDragOver={onDragOver}
                         onDrop={onDrop}
                         onDragEnd={onDragEnd}
+                        onCellMenu={onCellMenu}
                       />
                     ))}
                   </tbody>
@@ -978,6 +1089,20 @@ function PriorityGrid({ onClassic }) {
         </main>
       </div>
 
+      {cellMenuCol && (
+        <CellMenu
+          key={`${cellMenu.key}:${cellMenu.x}:${cellMenu.y}`}
+          menu={cellMenu}
+          col={cellMenuCol}
+          hasFilter={!!activeFilters[cellMenu.key] || !!activeText[cellMenu.key]}
+          onOnly={() => { setColumnFilter(cellMenu.key, [cellMenu.fkey]); setCellMenu(null) }}
+          onHide={() => { hideValue(cellMenu.key, cellMenu.fkey); setCellMenu(null) }}
+          onText={(f) => { setTextFilter(cellMenu.key, f); setCellMenu(null) }}
+          onClear={() => { setColumnFilter(cellMenu.key, null); setTextFilter(cellMenu.key, null); setCellMenu(null) }}
+          onClose={() => setCellMenu(null)}
+        />
+      )}
+
       {popoverCol && (
         <FilterPopover
           key={popoverCol.key}
@@ -986,6 +1111,8 @@ function PriorityGrid({ onClassic }) {
           selected={activeFilters[popoverCol.key]}
           sort={effSort}
           anchor={popover.anchor}
+          textFilter={activeText[popoverCol.key]}
+          onText={(f) => { setTextFilter(popoverCol.key, f); setPopover(null) }}
           onSort={(dir) => { patchGrid({ sort: dir ? { key: popoverCol.key, dir } : null }); setPopover(null) }}
           onApply={(vals) => { setColumnFilter(popoverCol.key, vals); setPopover(null) }}
           onClose={() => setPopover(null)}

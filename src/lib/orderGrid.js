@@ -230,6 +230,20 @@ export function applyColumnFilters(orders, filters, ctx, exceptKey = null) {
   return orders.filter((o) => active.every(([col, set]) => set.has(filterKeyOf(col, o, ctx))))
 }
 
+// Text filters ("contains booth"), one per column, on the text shown in the
+// cell. textFilters: { [colKey]: { op: 'contains' | 'notContains', text } }
+export const TEXT_OPS = { contains: 'contains', notContains: "doesn't contain" }
+export function applyTextFilters(orders, textFilters, ctx, exceptKey = null) {
+  const active = Object.entries(textFilters || {})
+    .filter(([k, f]) => k !== exceptKey && f && String(f.text || '').trim() && columnByKey.has(k))
+    .map(([k, f]) => [columnByKey.get(k), f.op === 'notContains', String(f.text).trim().toLowerCase()])
+  if (active.length === 0) return orders
+  return orders.filter((o) => active.every(([col, neg, needle]) => {
+    const hit = String(col.text(o, ctx) || '').toLowerCase().includes(needle)
+    return neg ? !hit : hit
+  }))
+}
+
 const SEARCH_FIELDS = ['kwitasie_nr', 'ord_nr', 'product_code', 'product_name', 'customer_code', 'customer_name', 'notes', 'group', 'original_item_code']
 export function matchesSearch(o, q) {
   if (!q) return true
@@ -258,6 +272,7 @@ export function filterOrders(orders, state = {}, ctx = {}, opts = {}) {
   rows = applyQuickFilters(rows, state.quick, opts)
   if (state.search) rows = rows.filter((o) => matchesSearch(o, state.search))
   rows = applyColumnFilters(rows, state.filters, ctx)
+  rows = applyTextFilters(rows, state.textFilters, ctx)
   return rows
 }
 
