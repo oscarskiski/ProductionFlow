@@ -8,6 +8,7 @@ import {
   orderSendDate,
   workDaysUntil,
 } from './scheduling'
+import { priorityCompare } from './orderGrid'
 
 // Dept tab id (UI) → orders.department value (DB)
 const DEPT_TAB_TO_DB = {
@@ -50,19 +51,26 @@ const wkLabel = (n) => `Wk ${n}`
 // Comparator that mirrors loadPriority's sort: manual ranks first (asc), then
 // unranked by CR asc with bottleneck-minutes tiebreak. Pulled out so callers
 // (e.g. PriorityScreen after a drag-drop) can re-sort locally without round-tripping.
+// The comparator itself lives in the pure lib/orderGrid module.
 export function sortByPriority(orders) {
-  return [...orders].sort((a, b) => {
-    const aR = a.priority_rank
-    const bR = b.priority_rank
-    if (aR != null && bR != null) return aR - bR
-    if (aR != null) return -1
-    if (bR != null) return 1
-    const aHas = a.cr != null && Number.isFinite(a.cr)
-    const bHas = b.cr != null && Number.isFinite(b.cr)
-    if (aHas !== bHas) return aHas ? -1 : 1
-    if (aHas && a.cr !== b.cr) return a.cr - b.cr
-    return (b.total_minutes || 0) - (a.total_minutes || 0)
-  })
+  return [...orders].sort(priorityCompare)
+}
+
+// Persist many rank changes at once (Priority grid drag). Plain updates by id
+// run in parallel, 20 at a time — an upsert can't be used because a partial
+// {id, priority_rank} row would fail the orders NOT NULL checks on insert.
+// Throws after all chunks ran if any update failed.
+export async function saveOrderRanks(updates, chunkSize = 20) {
+  if (!updates || updates.length === 0) return
+  const failures = []
+  for (let i = 0; i < updates.length; i += chunkSize) {
+    const part = updates.slice(i, i + chunkSize)
+    const results = await Promise.all(part.map((u) =>
+      supabase.from('orders').update({ priority_rank: u.priority_rank }).eq('id', u.id),
+    ))
+    results.forEach((r) => { if (r.error) failures.push(r.error.message) })
+  }
+  if (failures.length) throw new Error(`Update ranks: ${failures.length} of ${updates.length} failed — ${failures[0]}`)
 }
 
 // Persist a new manual ordering. `updates` = [{ id, priority_rank }].
@@ -83,11 +91,14 @@ export async function setOrderRanks(updates) {
 // `orderIds` is an array of order.id UUIDs.
 export async function resetWeekRanks(orderIds) {
   if (!orderIds || orderIds.length === 0) return
-  const { error } = await supabase
-    .from('orders')
-    .update({ priority_rank: null })
-    .in('id', orderIds)
-  if (error) throw new Error(`Reset ranks: ${error.message}`)
+  // Chunked so a large id list doesn't overflow the request URL.
+  for (let i = 0; i < orderIds.length; i += 200) {
+    const { error } = await supabase
+      .from('orders')
+      .update({ priority_rank: null })
+      .in('id', orderIds.slice(i, i + 200))
+    if (error) throw new Error(`Reset ranks: ${error.message}`)
+  }
 }
 
 // Load every order for a department (or all), enriched with product name,

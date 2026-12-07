@@ -1,5 +1,6 @@
 import { supabase } from './supabase'
 import { scheduleAndWrite } from './scheduling'
+import { parseAccessDate, parsePrice } from './orderGrid'
 
 // ============================================================
 // Config & error helpers
@@ -170,30 +171,9 @@ function clampInt(v, min, max) {
   return n >= min && n <= max ? n : null
 }
 
-// Parse a date string → ISO YYYY-MM-DD for Postgres `date`. Accepts both the
-// Access-era DD/MM/YYYY shape and the newer YYYY/MM/DD export shape; "-" is
-// also accepted as the separator. Returns null on blank input, on an
-// unrecognised shape, or when components are out of range.
-function parseAccessDate(v) {
-  if (blank(v)) return null
-  const parts = String(v).trim().split(/[/-]/)
-  if (parts.length !== 3) return null
-  let day, month, year
-  if (parts[0].length === 4) {
-    // YYYY/MM/DD (ISO-ish)
-    year = parseInt(parts[0], 10)
-    month = parseInt(parts[1], 10)
-    day = parseInt(parts[2], 10)
-  } else {
-    // DD/MM/YYYY (Access export)
-    day = parseInt(parts[0], 10)
-    month = parseInt(parts[1], 10)
-    year = parseInt(parts[2], 10)
-  }
-  if (!Number.isFinite(day) || !Number.isFinite(month) || !Number.isFinite(year)) return null
-  if (day < 1 || day > 31 || month < 1 || month > 12 || year < 1900 || year > 2100) return null
-  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
-}
+// parseAccessDate (DD/MM/YYYY or YYYY/MM/DD → ISO) and parsePrice
+// ("R 1 312.00" → 1312) live in the pure lib/orderGrid module so they can be
+// unit-tested.
 
 function chunk(arr, size) {
   const out = []
@@ -230,7 +210,9 @@ function detectDepartment(group) {
 // Orders import
 //   Columns (normalised, case-insensitive):
 //     kwitasie #, qty, item, beskrywing, hout, ord #, group,
-//     week, dag, send, dday, tak, note
+//     week, dag, send, dday, tak, note, due
+//   Optional (skipped when absent): rdate → requested_date,
+//     bestel → order_date, prys → order_prices.price
 // ============================================================
 export async function importOrders(file, onProgress = () => {}) {
   ensureSupabaseConfigured()
@@ -272,6 +254,15 @@ export async function importOrders(file, onProgress = () => {}) {
     )
   }
 
+  // Optional columns: only written when the CSV has them, so a file without
+  // e.g. Prys never blanks values imported earlier.
+  const hasCol = (name) => idx.map.get(normHeader(name)) != null
+  const hasRDate = hasCol('RDate')
+  const hasBestel = hasCol('Bestel')
+  const hasPrys = hasCol('Prys')
+  // kwitasie_nr → price; saved to order_prices after the orders upsert.
+  const priceByKwitasie = new Map()
+
   // 1. Parse / validate rows --------------------------------------------------
   // `rawItemCode` is the Access CSV's Item value verbatim — kept on the order
   // row as `original_item_code` even after we redirect product_code via aliases
@@ -291,13 +282,21 @@ export async function importOrders(file, onProgress = () => {}) {
 
     const groupStr = cleanStr(pick(row, 'Group'))
     // Only the customer-committed Due date drives anything. RDate is a soft
-    // request; it never falls back into due_date or scheduling. (For now RDate
-    // is dropped; if you want it stored for display add an `rdate` column.)
+    // request: stored as requested_date for display, never used for
+    // due_date or scheduling.
     const dueDate = parseAccessDate(pick(row, 'Due'))
     // prod_week / prod_day are intentionally NOT taken from the CSV's Week/Dag
     // columns — those are Access's old plan and we disregard them. The scheduler
     // is the sole writer of prod_week/prod_day, derived backwards from Send.
+    const extra = {}
+    if (hasRDate) extra.requested_date = parseAccessDate(pick(row, 'RDate'))
+    if (hasBestel) extra.order_date = parseAccessDate(pick(row, 'Bestel'))
+    if (hasPrys) {
+      const price = parsePrice(pick(row, 'Prys'))
+      if (price != null) priceByKwitasie.set(kwitasie, price)
+    }
     orders.push({
+      ...extra,
       kwitasie_nr: kwitasie,
       qty,
       // product_code is filled in below by the alias-resolution pass.
@@ -410,15 +409,57 @@ export async function importOrders(file, onProgress = () => {}) {
   })
 
   // 4. Upsert ------------------------------------------------------------------
+  // requested_date / order_date need scripts/sql/05. If the database doesn't
+  // have them yet, drop them and carry on (reported as datesError).
   let processed = 0
+  let dateCols = hasRDate || hasBestel
+  const stripDates = (rows) => rows.map(({ requested_date, order_date, ...rest }) => rest) // eslint-disable-line no-unused-vars
+  const idByKwitasie = new Map()
   for (const part of chunk(orders, 500)) {
     if (part.length === 0) continue
-    const { error } = await supabase
+    let rows = dateCols ? part : stripDates(part)
+    let { data, error } = await supabase
       .from('orders')
-      .upsert(part, { onConflict: 'kwitasie_nr' })
+      .upsert(rows, { onConflict: 'kwitasie_nr' })
+      .select('id, kwitasie_nr')
+    if (error && dateCols && /requested_date|order_date/.test(error.message || '')) {
+      dateCols = false
+      result.datesError = error.message
+      rows = stripDates(part)
+      ;({ data, error } = await supabase
+        .from('orders')
+        .upsert(rows, { onConflict: 'kwitasie_nr' })
+        .select('id, kwitasie_nr'))
+    }
     if (error) throw wrap(`Upserting orders (batch of ${part.length})`, error)
+    ;(data || []).forEach((r) => idByKwitasie.set(r.kwitasie_nr, r.id))
     processed += part.length
     onProgress({ stage: 'orders', current: processed, total: orders.length })
+  }
+
+  // 4b. Prices → order_prices (Boss-readable only). Never fails the import:
+  // a Manager re-importing existing prices, or a database without the table,
+  // just reports why prices weren't saved.
+  if (priceByKwitasie.size > 0) {
+    const now = new Date().toISOString()
+    const priceRows = []
+    priceByKwitasie.forEach((price, kw) => {
+      const id = idByKwitasie.get(kw)
+      if (id) priceRows.push({ order_id: id, price, updated_at: now })
+    })
+    result.pricesSaved = 0
+    try {
+      onProgress({ stage: 'prices', current: 0, total: priceRows.length })
+      for (const part of chunk(priceRows, 500)) {
+        const { error } = await supabase.from('order_prices').upsert(part, { onConflict: 'order_id' })
+        if (error) throw new Error(error.message)
+        result.pricesSaved += part.length
+        onProgress({ stage: 'prices', current: result.pricesSaved, total: priceRows.length })
+      }
+    } catch (e) {
+      result.pricesError = e.message || String(e)
+      console.warn('[importOrders] prices not saved (non-fatal):', result.pricesError)
+    }
   }
 
   // 5. Backwards-schedule each order from its due_date ---------------------

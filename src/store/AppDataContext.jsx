@@ -20,7 +20,12 @@ import { crBand } from '../lib/priority'
 
 const AppDataContext = createContext(null)
 
-const ORDER_COLS = 'id, kwitasie_nr, qty, qty_done, status, product_code, customer_code, department, due_date, prod_week, prod_day, send_week, send_day, description, priority_rank, ord_nr, "group", wood_type, notes, needs_review, original_item_code, ready_for_dispatch_at, shipped_at, baseline_prod_week, baseline_prod_day, reschedule_count, last_rescheduled_at, split_group, batch_index, batch_count'
+const ORDER_COLS_BASE = 'id, kwitasie_nr, qty, qty_done, status, product_code, customer_code, department, due_date, prod_week, prod_day, send_week, send_day, description, priority_rank, ord_nr, "group", wood_type, notes, needs_review, original_item_code, ready_for_dispatch_at, shipped_at, baseline_prod_week, baseline_prod_day, reschedule_count, last_rescheduled_at, split_group, batch_index, batch_count'
+// requested_date / order_date arrive with scripts/sql/05 — until that has run
+// the load retries with ORDER_COLS_BASE.
+const ORDER_COLS = `${ORDER_COLS_BASE}, requested_date, order_date`
+const isMissingDateColumns = (msg) =>
+  /requested_date|order_date/.test(msg || '') && /does not exist|schema cache|could not find/i.test(msg || '')
 
 // Parse the order's Group column into every dept the order touches. Steel
 // factory only: "Frn & St", "Chr & St", "CNC & St", "Steel" all land on
@@ -103,6 +108,16 @@ export function AppDataProvider({ children }) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [lastSynced, setLastSynced] = useState(null)
+  // order_id → price. Boss only (order_prices is Boss-readable); empty for
+  // everyone else or when the table doesn't exist yet.
+  const [orderPrices, setOrderPrices] = useState(() => new Map())
+
+  // Data only loads for a login the database has confirmed — without one the
+  // database rules return nothing anyway. null = still checking.
+  const [user, setUser] = useState(null)
+  const [sessionChecked, setSessionChecked] = useState(false)
+  const [sessionError, setSessionError] = useState(null)
+  const isBoss = user?.role === 'Boss'
 
   const reload = useCallback(async () => {
     setLoading(true)
@@ -128,8 +143,12 @@ export function AppDataProvider({ children }) {
         return all
       }
 
-      const [oData, pData, ptData, msData, mData, cData, eData, hData, bData, fData, schData, otData] = await Promise.all([
-        loadAll('orders', ORDER_COLS),
+      const [oData, pData, ptData, msData, mData, cData, eData, hData, bData, fData, schData, otData, prData] = await Promise.all([
+        loadAll('orders', ORDER_COLS).catch((err) => {
+          if (!isMissingDateColumns(err.message)) throw err
+          console.warn('[AppDataContext] orders.requested_date / order_date missing (run scripts/sql/05):', err.message)
+          return loadAll('orders', ORDER_COLS_BASE)
+        }),
         loadAll('products', 'id, code, description, "group", department, default_priority, folder_id, abbreviations, is_dispatch_only'),
         loadAll('parts', 'id, product_id, name, qty_per_unit, length, width, thickness, material_code, part_priority, is_assembly, department'),
         loadAll('machine_steps', 'id, part_id, sequence, machine_name, alt_machine_names, seconds_per_part, setup_time'),
@@ -149,6 +168,13 @@ export function AppDataProvider({ children }) {
             console.warn('[AppDataContext] order_tracks load failed (run migration 010?):', err.message)
             return []
           }),
+        // Prices are Boss-only; a missing table (pre-migration-05) → no prices.
+        isBoss
+          ? loadAll('order_prices', 'order_id, price').catch((err) => {
+            console.warn('[AppDataContext] order_prices load failed (run scripts/sql/05?):', err.message)
+            return []
+          })
+          : Promise.resolve([]),
       ])
       // Mirror the old destructured-response shape so the existing setters
       // below stay untouched.
@@ -176,19 +202,16 @@ export function AppDataProvider({ children }) {
       setFolders(active.folders)
       setSchedule(active.schedule)
       setOrderTracks(active.orderTracks)
+      setOrderPrices(new Map((prData || [])
+        .filter((r) => r.price != null)
+        .map((r) => [r.order_id, Number(r.price)])))
       setLastSynced(new Date())
     } catch (err) {
       setError(err.message || String(err))
     } finally {
       setLoading(false)
     }
-  }, [])
-
-  // Data only loads for a login the database has confirmed — without one the
-  // database rules return nothing anyway. null = still checking.
-  const [user, setUser] = useState(null)
-  const [sessionChecked, setSessionChecked] = useState(false)
-  const [sessionError, setSessionError] = useState(null)
+  }, [isBoss])
 
   const checkSession = useCallback(async () => {
     setSessionError(null)
@@ -377,6 +400,14 @@ export function AppDataProvider({ children }) {
   // round-tripping a full reload.
   const applyOrderUpdate = useCallback((orderId, patch) => {
     setOrders((prev) => prev.map((o) => o.id === orderId ? { ...o, ...patch } : o))
+  }, [])
+
+  // Many-order patch in one state update: `patches` = [{ id, ...fields }].
+  // Used by the Priority grid's drag-to-rank (one re-render, not one per row).
+  const applyOrdersPatch = useCallback((patches) => {
+    if (!Array.isArray(patches) || patches.length === 0) return
+    const byId = new Map(patches.map((p) => [p.id, p]))
+    setOrders((prev) => prev.map((o) => (byId.has(o.id) ? { ...o, ...byId.get(o.id) } : o)))
   }, [])
 
   // Single-order insert. Used by NewOrderForm so a manual entry shows up
@@ -693,6 +724,7 @@ export function AppDataProvider({ children }) {
     enrichedOrders,
     tracksByOrderId,
     productionCompleteByOrderId,
+    orderPrices,
     loading, isLoading: loading, error, lastSynced,
     reload, refresh: reload,
     user, signedIn, signedOut,
@@ -701,12 +733,12 @@ export function AppDataProvider({ children }) {
     applyMachineUpsert, applyMachineDelete, applyMachineReorder,
     applyFolderAdd, applyFolderUpdate, applyFolderDelete,
     applyScheduleRegenerate, applyScheduleByOrders, applyScheduleRowUpdate, applyScheduleReschedule,
-    applyOrdersReconciled, applyOrderUpdate, applyOrderInsert, applyOrdersDelete,
+    applyOrdersReconciled, applyOrderUpdate, applyOrderInsert, applyOrdersDelete, applyOrdersPatch,
     ...lookups,
   }), [
     orders, products, parts, machineSteps, machines, customers, employees,
     holidays, bufferDays, folders, schedule, orderTracks, enrichedOrders,
-    tracksByOrderId, productionCompleteByOrderId,
+    tracksByOrderId, productionCompleteByOrderId, orderPrices, applyOrdersPatch,
     loading, error, lastSynced, reload, getOrdersForWeek, getProductWithParts,
     user, signedIn, signedOut,
     applyProductSave, applyProductDelete, applyProductMove, applyProductPatch, applyFolderAdd, applyFolderUpdate, applyFolderDelete,

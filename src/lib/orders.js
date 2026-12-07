@@ -61,3 +61,15 @@ export async function unmarkShipped(orderId) {
   if (error) throw new Error(`Unmarking shipped: ${error.message}`)
   return data
 }
+
+// Delete many orders by id (Priority bulk delete / detail-panel delete).
+// Schedule rows and order_tracks go with them via ON DELETE CASCADE.
+// Chunked so a large selection doesn't overflow the request URL.
+export async function deleteOrders(orderIds) {
+  const ids = (orderIds || []).filter(Boolean)
+  if (ids.length === 0) return
+  for (let i = 0; i < ids.length; i += 200) {
+    const { error } = await supabase.from('orders').delete().in('id', ids.slice(i, i + 200))
+    if (error) throw new Error(`Deleting orders: ${error.message}`)
+  }
+}

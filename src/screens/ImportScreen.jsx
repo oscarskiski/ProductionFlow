@@ -35,6 +35,7 @@ const STAGES = {
   parts: 'Ensuring parts',
   classifying: 'Classifying records',
   orders: 'Upserting orders',
+  prices: 'Saving prices',
   machine_steps: 'Upserting machine steps',
   done: 'Done',
 }
@@ -299,6 +300,21 @@ function ResultPanel({ result, kind }) {
           )}
         </div>
       )}
+      {kind === 'orders' && result.pricesSaved > 0 && !result.pricesError && (
+        <div style={{ fontSize: 12, color: 'var(--ink-3)' }}>
+          · <b style={{ color: 'var(--ink-2)' }}>{result.pricesSaved}</b> prices saved
+        </div>
+      )}
+      {kind === 'orders' && result.pricesError && (
+        <div style={{ fontSize: 12, color: 'var(--amber)' }}>
+          Prices not saved: {result.pricesError}
+        </div>
+      )}
+      {kind === 'orders' && result.datesError && (
+        <div style={{ fontSize: 12, color: 'var(--amber)' }}>
+          Order / requested dates not saved (run scripts/sql/05 first): {result.datesError}
+        </div>
+      )}
       {kind === 'orders' && result.scheduleError && (
         <div style={{ fontSize: 12, color: 'var(--red)' }}>
           Scheduling failed: {result.scheduleError}
@@ -510,6 +526,7 @@ export default function ImportScreen() {
         <div className="intro">
           Imports are <b>idempotent</b>: re-uploading the same file just updates existing rows.
           Orders match on <code>Kwitasie #</code>; machine steps match on <code>Code</code> + <code>Seq</code>.
+          Order columns: <code>Kwitasie #</code>, <code>Qty</code>, <code>Item</code>, <code>Tak</code> (required), plus <code>Beskrywing</code>, <code>Ord #</code>, <code>Group</code>, <code>Send</code>, <code>DDay</code>, <code>Note</code>, <code>Due</code>, <code>RDate</code> (requested date), <code>Bestel</code> (order date) and <code>Prys</code> (price, Boss-only) — any of these may be missing.
           Missing products and customers are auto-created as stubs — classify them on the Products / Customers screens afterwards.
           Files are decoded as <b>latin-1</b> to handle the Afrikaans characters from Access exports.
         </div>
