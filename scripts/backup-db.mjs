@@ -17,7 +17,9 @@ const url = env.VITE_SUPABASE_URL, key = env.VITE_SUPABASE_ANON_KEY
 if (!url || !key) { console.error('No VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY in .env'); process.exit(1) }
 
 const TABLES = ['customers', 'department_settings', 'folders', 'machines', 'products', 'parts', 'machine_steps',
-  'orders', 'order_tracks', 'schedule', 'public_holidays', 'messages', 'push_subscriptions', 'sub_departments']
+  'orders', 'order_tracks', 'schedule', 'public_holidays', 'messages', 'push_subscriptions', 'sub_departments',
+  // Added later (scripts/sql/05, 06). Prices are Boss-only, so a Manager backup skips them.
+  'order_prices', 'steel_materials', 'steel_prices', 'cutting_list', 'cutting_list_changes']
 
 const rl = createInterface({ input: process.stdin, output: process.stdout })
 const ask = (q) => new Promise((res) => rl.question(q, res))
