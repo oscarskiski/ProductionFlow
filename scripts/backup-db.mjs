@@ -78,3 +78,5 @@ if (who.role === 'Boss') {
 await supabase.rpc('pin_logout')
 await supabase.auth.signOut()
 console.log(`\n${ok ? 'Backup complete' : 'Backup finished with skipped tables'}: ${decodeURIComponent(out.pathname).replace(/^\//, '')}`)
+// The hidden PIN prompt leaves the keyboard listener open; exit so the terminal is free again.
+process.exit(ok ? 0 : 1)
