@@ -1,7 +1,9 @@
+import { useEffect, useState } from 'react'
 import { NavLink, useNavigate } from 'react-router-dom'
 import { getCurrentUser, signOut, deptLabel } from '../lib/auth'
 import { useAppData } from '../store/AppDataContext'
 import { useMessages } from '../store/MessagesContext'
+import { countOpenCuttingChanges } from '../lib/cuttingList'
 import {
   Grid,
   List,
@@ -23,6 +25,7 @@ import {
   Coins,
   Gauge,
   CalendarRange,
+  Scissors,
 } from 'lucide-react'
 
 const iconMap = {
@@ -45,6 +48,7 @@ const iconMap = {
   coins: Coins,
   gauge: Gauge,
   planner: CalendarRange,
+  scissors: Scissors,
 }
 
 function I({ n, s = 16, w = 1.8 }) {
@@ -308,6 +312,7 @@ const sections = [
   {
     group: 'Config', items: [
       { id: 'prod', to: '/products', label: 'Products', icon: 'pkg', roles: ['Boss', 'Manager'] },
+      { id: 'cutchg', to: '/cutting-changes', label: 'Cutting Changes', icon: 'scissors', roles: ['Boss', 'Manager'], badgeKey: 'cuttingChanges' },
       { id: 'mach', to: '/machines', label: 'Machines', icon: 'machine', roles: ['Boss', 'Manager'] },
       { id: 'cost', to: '/costing', label: 'Costing', icon: 'coins', roles: ['Boss'] },
       { id: 'cust', to: '/customers', label: 'Customers', icon: 'users', roles: ['Boss', 'Manager'] },
@@ -332,12 +337,22 @@ export default function Sidebar() {
   const user = getCurrentUser()
   const { isLoading, lastSynced, orders, signedOut } = useAppData()
   const { unread: msgUnread } = useMessages()
+  // Cutting-list edits not yet copied into Access (Boss / Manager only).
+  const [openCuttingChanges, setOpenCuttingChanges] = useState(0)
+  const seesCutting = user?.role === 'Boss' || user?.role === 'Manager'
+  useEffect(() => {
+    if (!seesCutting) return
+    let live = true
+    countOpenCuttingChanges().then((n) => { if (live) setOpenCuttingChanges(n) })
+    return () => { live = false }
+  }, [seesCutting])
   // Live counters surfaced as sidebar badges. Lookup by `badgeKey` on each
   // nav item — keeps the sections config declarative. Reconcile badge counts
   // only orders that NEED MANUAL ACTION (product code couldn't be matched
   // from CSV import). Unscheduled-but-valid orders are noise here.
   const liveBadges = {
     needsReview: (orders || []).filter((o) => o.needs_review).length,
+    cuttingChanges: openCuttingChanges,
   }
   const handleLogout = async () => {
     await signOut()

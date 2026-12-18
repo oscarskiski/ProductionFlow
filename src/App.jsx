@@ -12,6 +12,7 @@ import TrackingScreen from './screens/TrackingScreen'
 import ProductsScreen from './screens/ProductsScreen'
 import MachinesScreen from './screens/MachinesScreen'
 import CostingScreen from './screens/CostingScreen'
+import CuttingChangesScreen from './screens/CuttingChangesScreen'
 import CustomersScreen from './screens/CustomersScreen'
 import OptionsScreen from './screens/OptionsScreen'
 import ImportScreen from './screens/ImportScreen'
@@ -56,6 +57,11 @@ function App() {
         <Route path="/machines" element={
           <RoleGate allow={['Boss', 'Manager']}>
             <MachinesScreen />
+          </RoleGate>
+        } />
+        <Route path="/cutting-changes" element={
+          <RoleGate allow={['Boss', 'Manager']}>
+            <CuttingChangesScreen />
           </RoleGate>
         } />
         <Route path="/costing" element={

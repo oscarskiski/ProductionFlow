@@ -4,14 +4,19 @@ import Sidebar from '../components/Sidebar'
 import TopbarActions from '../components/TopbarActions'
 import { useAppData } from '../store/AppDataContext'
 import { computeProductLabour, formatRand } from '../lib/costing'
+import { computeProductSteel } from '../lib/cuttingListCore'
+import { useCuttingData } from '../store/useCuttingData'
 import {
   Hammer, Truck, Grid, Search, X,
   ChevronRight, AlertTriangle, Coins, Clock, Wrench,
 } from 'lucide-react'
 
-// Labour Costing — what one finished product costs in machine labour, from each
-// machine's R/hour rate (set on the Machines screen). Per-unit = machine
-// run-time cost + setup amortised over a batch size the user picks.
+// Costing — what one finished product costs, in two separate parts that are
+// added for the total:
+//   * Labour: from each machine's R/hour rate (set on the Machines screen).
+//     Per-unit = machine run-time cost + setup amortised over a batch size.
+//   * Steel: from the product's cutting list and the steel list from Access
+//     (meters × Cost per meter; the quoted Price per meter is shown beside it).
 
 const DEPT_TABS = [
   { id: 'all', label: 'All', Icon: Grid },
@@ -103,14 +108,69 @@ html, body { margin:0; padding:0; min-height:100vh; font-family:'Inter',-apple-s
 .brk .rcost { color:var(--navy); font-weight:700; }
 .empty-row { padding:14px; font-size:12px; color:var(--ink-3); font-style:italic; }
 
+.sec-title { font-size:10px; text-transform:uppercase; letter-spacing:0.07em; font-weight:700; color:var(--ink-3); padding:12px 10px 2px; }
+.brk .quote { color:var(--ink-3); }
+.totals { margin:10px 10px 0; padding:10px 12px; border-radius:12px; background:var(--surface-3); display:grid; grid-template-columns:1fr auto; gap:4px 16px; font-size:12px; color:var(--ink-2); font-variant-numeric:tabular-nums; }
+.totals .v { text-align:right; font-weight:600; color:var(--ink); }
+.totals .grand { font-size:14px; font-weight:800; color:var(--ink); border-top:1px solid var(--hairline-2); padding-top:6px; margin-top:2px; }
+.totals .soft { color:var(--ink-3); }
+
 @media (max-width: 860px) {
   .card-head { grid-template-columns:16px 1fr auto; gap:10px; padding:13px 14px; }
   .brk th:nth-child(3), .brk td:nth-child(3) { display:none; } /* hide s/part detail on phones */
 }
 `
 
+function SteelTable({ steel }) {
+  if (!steel.hasRows) {
+    return <div className="empty-row">No cutting list for this product yet. Import it on the Import page.</div>
+  }
+  return (
+    <table className="brk">
+      <thead>
+        <tr>
+          <th>Part</th>
+          <th>Steel</th>
+          <th className="num">LMQ × length</th>
+          <th className="num">Meters</th>
+          <th className="num">Quote / m</th>
+          <th className="num">Quote</th>
+          <th className="num">Cost / m</th>
+          <th className="num">Cost</th>
+        </tr>
+      </thead>
+      <tbody>
+        {steel.lines.map((ln, i) => (
+          <tr key={i}>
+            <td className="pn">{ln.part}</td>
+            <td className={ln.hasPrice ? 'mn' : 'no-rate'}>{ln.steelCode}</td>
+            <td className="num" title={ln.usedCLength ? 'No qLength, so cLength is used' : undefined}>
+              {ln.lmq} × {ln.lengthMm}mm{ln.usedCLength ? ' (c)' : ''}
+            </td>
+            <td className="num">{ln.meters.toFixed(3)}</td>
+            <td className="num quote">{ln.pricePerM != null ? formatRand(ln.pricePerM) : <span className="no-rate">no price</span>}</td>
+            <td className="num quote">{formatRand(ln.quoted)}</td>
+            <td className="num">{ln.costPerM != null ? formatRand(ln.costPerM) : <span className="no-rate">no cost</span>}</td>
+            <td className="num rcost">{formatRand(ln.cost)}</td>
+          </tr>
+        ))}
+      </tbody>
+      <tfoot>
+        <tr>
+          <td colSpan={3}>Steel per product</td>
+          <td className="num">{steel.meters.toFixed(2)} m</td>
+          <td />
+          <td className="num">{formatRand(steel.quoted)}</td>
+          <td />
+          <td className="num rcost">{formatRand(steel.cost)}</td>
+        </tr>
+      </tfoot>
+    </table>
+  )
+}
+
 function ProductCostCard({ row, batchSize, open, onToggle }) {
-  const { product, labour } = row
+  const { product, labour, steel, total } = row
   return (
     <div className={`card ${open ? 'open' : ''}`}>
       <div className="card-head" onClick={onToggle}>
@@ -120,20 +180,25 @@ function ProductCostCard({ row, batchSize, open, onToggle }) {
           <div className="desc">{product.description || '—'}</div>
           <div className="meta">
             {labour.lines.length} step{labour.lines.length === 1 ? '' : 's'}
+            {' · '}{steel.hasRows ? `${steel.lines.length} cut${steel.lines.length === 1 ? '' : 's'}` : 'no cutting list'}
             {labour.hasMissing && (
               <> · <span className="miss"><AlertTriangle size={11} /> {labour.missingRates.length} machine(s) with no rate</span></>
+            )}
+            {steel.hasMissing && (
+              <> · <span className="miss"><AlertTriangle size={11} /> {steel.missingCodes.length} steel code(s) with no price</span></>
             )}
           </div>
         </div>
         <div className="cost-block">
-          <div className={`total ${labour.perUnit > 0 ? '' : 'zero'}`}>{formatRand(labour.perUnit)}</div>
+          <div className={`total ${total > 0 ? '' : 'zero'}`}>{formatRand(total)}</div>
           <div className="split">
-            run <b>{formatRand(labour.runCost)}</b> + setup <b>{formatRand(labour.setupPerUnit)}</b>
+            labour <b>{formatRand(labour.perUnit)}</b> + steel <b>{formatRand(steel.cost)}</b>
           </div>
-          <div className="per">labour / product</div>
+          <div className="per">cost / product</div>
         </div>
       </div>
       <div className="card-body">
+        <div className="sec-title">Labour</div>
         {labour.lines.length === 0 ? (
           <div className="empty-row">No parts/steps defined for this product — set up its parts map first.</div>
         ) : (
@@ -173,6 +238,15 @@ function ProductCostCard({ row, batchSize, open, onToggle }) {
             </tfoot>
           </table>
         )}
+        <div className="sec-title">Steel</div>
+        <SteelTable steel={steel} />
+        <div className="totals">
+          <span>Labour</span><span className="v">{formatRand(labour.perUnit)}</span>
+          <span>Steel (cost)</span><span className="v">{formatRand(steel.cost)}</span>
+          <span className="grand">Total cost per product</span><span className="v grand">{formatRand(total)}</span>
+          <span className="soft">With steel at quote price: labour + {formatRand(steel.quoted)}</span>
+          <span className="v soft">{formatRand(labour.perUnit + steel.quoted)}</span>
+        </div>
       </div>
     </div>
   )
@@ -189,16 +263,20 @@ export default function CostingScreen() {
   const [batchSize, setBatchSize] = useState(50)
   const [openIds, setOpenIds] = useState(() => new Set())
 
+  const { rowsByProduct, priceByCode, error: steelError } = useCuttingData()
+
   const bs = batchSize > 0 ? batchSize : 1
 
-  // Cost every product once for the current batch size.
+  // Cost every product once for the current batch size. Labour and steel are
+  // worked out separately and only added together for the total.
   const rows = useMemo(() => {
     return (products || []).map((p) => {
       const parts = partsByProduct.get(p.id) || []
       const labour = computeProductLabour({ parts, stepsByPart, machineByName, batchSize: bs })
-      return { product: p, labour }
+      const steel = computeProductSteel(rowsByProduct.get(p.id) || [], priceByCode)
+      return { product: p, labour, steel, total: labour.perUnit + steel.cost }
     })
-  }, [products, partsByProduct, stepsByPart, machineByName, bs])
+  }, [products, partsByProduct, stepsByPart, machineByName, bs, rowsByProduct, priceByCode])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -212,13 +290,20 @@ export default function CostingScreen() {
           String(r.product.description || '').toLowerCase().includes(q)
       })
       // Most expensive first — surfaces the products worth pricing carefully.
-      .sort((a, b) => b.labour.perUnit - a.labour.perUnit)
+      .sort((a, b) => b.total - a.total)
   }, [rows, dept, query, deptsByCode])
 
   // Machines actually used in the visible products that have no rate set.
   const missingMachines = useMemo(() => {
     const s = new Set()
     for (const r of filtered) for (const m of r.labour.missingRates) s.add(m)
+    return [...s]
+  }, [filtered])
+
+  // Steel codes used in the visible products that have no price.
+  const missingSteel = useMemo(() => {
+    const s = new Set()
+    for (const r of filtered) for (const c of r.steel.missingCodes) s.add(c)
     return [...s]
   }, [filtered])
 
@@ -236,8 +321,8 @@ export default function CostingScreen() {
         <main className="main">
           <div className="topbar">
             <div>
-              <h1>Labour Costing</h1>
-              <div className="sub">Machine labour cost per product · set each machine's R/hour rate on the Machines screen</div>
+              <h1>Costing</h1>
+              <div className="sub">Machine labour + steel per product · machine R/hour rates on the Machines screen · steel prices and cutting lists from Access on the Import screen</div>
             </div>
             <div className="topbar-actions"><TopbarActions /></div>
           </div>
@@ -274,6 +359,18 @@ export default function CostingScreen() {
               <Link to="/machines">Set rates</Link>
             </div>
           )}
+
+          {missingSteel.length > 0 && (
+            <div className="banner">
+              <AlertTriangle size={15} className="ic" />
+              <div>
+                <strong>{missingSteel.length} steel code(s)</strong> in these cutting lists have no price, so steel costs are understated: {missingSteel.slice(0, 6).join(', ')}{missingSteel.length > 6 ? '…' : ''}
+              </div>
+              <Link to="/import">Import steel list</Link>
+            </div>
+          )}
+
+          {steelError && <div className="banner"><AlertTriangle size={15} className="ic" /><div>{steelError}</div></div>}
 
           {loading && <div className="state">Loading products…</div>}
           {error && <div className="state err">{error}</div>}

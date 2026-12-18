@@ -2,6 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 
 import { useLocation, useNavigate } from 'react-router-dom'
 import Sidebar from '../components/Sidebar'
 import TopbarActions from '../components/TopbarActions'
+import CuttingListPanel from '../components/CuttingListPanel'
 import { useAppData } from '../store/AppDataContext'
 import { useConfirm } from '../components/ConfirmDialog'
 import { canEdit } from '../lib/auth'
@@ -646,6 +647,7 @@ function ProductCard({
               </Fragment>
             ))
           )}
+          <CuttingListPanel product={product} canModify={canModify} />
         </div>
       )}
     </div>
@@ -1984,6 +1986,9 @@ function ProductForm({
             })()
           )}
           {deptConfirmDialog}
+
+          {/* Saved on its own (its own Save button), separate from Save Changes. */}
+          {isEdit && product && <CuttingListPanel product={product} canModify partNames={parts.map((p) => p.name)} />}
 
           {errorMsg && <div className="form-error">{errorMsg}</div>}
 

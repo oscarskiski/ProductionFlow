@@ -17,10 +17,14 @@ import {
   Wrench,
   Factory,
   Activity,
+  Scissors,
+  Coins,
 } from 'lucide-react'
 import { importOrders, importPartsMap } from '../lib/importCSV'
 import { deleteProductsWithoutParts } from '../lib/saveProduct'
 import { importSteelPartsMap } from '../lib/importSteelPartsMap'
+import { importCuttingLists, importSteelList } from '../lib/cuttingList'
+import { useCuttingData } from '../store/useCuttingData'
 import { Trash2 } from 'lucide-react'
 import { seedMachines } from '../lib/seedMachines'
 import { recalculateAll } from '../lib/scheduling'
@@ -37,6 +41,8 @@ const STAGES = {
   orders: 'Upserting orders',
   prices: 'Saving prices',
   machine_steps: 'Upserting machine steps',
+  steel: 'Saving steel list',
+  cutting: 'Replacing cutting lists',
   done: 'Done',
 }
 
@@ -94,6 +100,9 @@ html, body {
 .imp-head .icbox { width: 40px; height: 40px; border-radius: 12px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .imp-head .icbox.orders { background: var(--blue-soft); color: var(--blue); }
 .imp-head .icbox.parts { background: var(--purple-soft); color: var(--purple); }
+.imp-head .icbox.steel { background: var(--amber-soft); color: var(--amber); }
+.imp-opt { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--ink-2); cursor: pointer; }
+.imp-opt input { margin-top: 2px; }
 .imp-head h2 { font-size: 17px; font-weight: 600; color: var(--ink); margin: 0; letter-spacing: -0.02em; }
 .imp-head .desc { font-size: 12px; color: var(--ink-3); font-weight: 500; margin-top: 2px; }
 
@@ -152,6 +161,7 @@ html, body {
 function ImportCard({
   title, description, icon, accent,
   busy, file, setFile, onRun, progress, result, error, canModify = true,
+  kind, children,
 }) {
   const inputRef = useRef(null)
   const [drag, setDrag] = useState(false)
@@ -205,6 +215,8 @@ function ImportCard({
         )}
       </div>
 
+      {children}
+
       <div className="imp-btn-row">
         <button className="imp-btn" disabled={!file || busy || !canModify} onClick={onRun}>
           {busy
@@ -239,14 +251,65 @@ function ImportCard({
         </div>
       )}
 
-      {result && !error && <ResultPanel result={result} kind={accent} />}
+      {result && !error && <ResultPanel result={result} kind={kind || accent} />}
+    </div>
+  )
+}
+
+function CuttingResultPanel({ result }) {
+  const stats = [
+    { l: 'Products', v: result.products, mod: 'added' },
+    { l: 'Rows saved', v: result.rowsSaved, mod: 'updated' },
+    { l: 'Skipped', v: result.skippedOpen.length + result.unknownProducts.length, mod: 'skipped' },
+    { l: 'Errors', v: result.errors.length, mod: 'errors' },
+  ]
+  const list = (items) => items.slice(0, 40).join(', ') + (items.length > 40 ? `, …and ${items.length - 40} more` : '')
+  return (
+    <div className="result">
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, color: 'var(--green)' }}>
+        <Check size={15} strokeWidth={2.4} /> Import complete — {result.parsed} rows read
+      </div>
+      <div className="result-grid">
+        {stats.map(s => (
+          <div key={s.l} className={`stat ${s.mod}`}>
+            <span className="l">{s.l}</span>
+            <span className="v">{s.v}</span>
+          </div>
+        ))}
+      </div>
+      {result.skippedOpen.length > 0 && (
+        <div style={{ fontSize: 12, color: 'var(--amber)', fontWeight: 600 }}>
+          Not replaced, because these have app changes still to copy into Access (see Cutting Changes): {list(result.skippedOpen)}
+        </div>
+      )}
+      {result.unknownProducts.length > 0 && (
+        <div style={{ fontSize: 12, color: 'var(--amber)' }}>
+          Product codes not found in the app: {list(result.unknownProducts)}
+        </div>
+      )}
+      {result.unknownSteel?.length > 0 && (
+        <div style={{ fontSize: 12, color: 'var(--ink-3)' }}>
+          Steel codes not in the steel list yet (no price): {list(result.unknownSteel)}
+        </div>
+      )}
+      {result.errors.length > 0 && (
+        <div className="errors-list">
+          {result.errors.slice(0, 50).map((e, i) => (
+            <div key={i} className="err-row"><b>Line {e.line}</b><span>{e.reason}</span></div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
 
 function ResultPanel({ result, kind }) {
+  if (kind === 'cutting') return <CuttingResultPanel result={result} />
   const stats = []
-  if (kind === 'orders') {
+  if (kind === 'steellist') {
+    stats.push({ l: 'Codes saved', v: result.saved, mod: 'added' })
+    stats.push({ l: 'Errors', v: result.errors.length, mod: 'errors' })
+  } else if (kind === 'orders') {
     stats.push({ l: 'Added', v: result.added, mod: 'added' })
     stats.push({ l: 'Updated', v: result.updated, mod: 'updated' })
     stats.push({ l: 'Skipped', v: result.skipped, mod: 'skipped' })
@@ -368,6 +431,22 @@ export default function ImportScreen() {
   const [steelResult, setSteelResult] = useState(null)
   const [steelError, setSteelError] = useState(null)
 
+  const isBoss = appData.user?.role === 'Boss'
+  const { reload: reloadCuttingData } = useCuttingData()
+
+  const [cutFile, setCutFile] = useState(null)
+  const [cutBusy, setCutBusy] = useState(false)
+  const [cutProgress, setCutProgress] = useState(null)
+  const [cutResult, setCutResult] = useState(null)
+  const [cutError, setCutError] = useState(null)
+  const [cutOverwrite, setCutOverwrite] = useState(false)
+
+  const [steelListFile, setSteelListFile] = useState(null)
+  const [steelListBusy, setSteelListBusy] = useState(false)
+  const [steelListProgress, setSteelListProgress] = useState(null)
+  const [steelListResult, setSteelListResult] = useState(null)
+  const [steelListError, setSteelListError] = useState(null)
+
   const [seedBusy, setSeedBusy] = useState(false)
   const [recalcBusy, setRecalcBusy] = useState(false)
   const [cleanupBusy, setCleanupBusy] = useState(false)
@@ -487,6 +566,35 @@ export default function ImportScreen() {
     }
   }
 
+  const runCutting = async () => {
+    setCutBusy(true); setCutError(null); setCutResult(null)
+    setCutProgress({ stage: 'reading', current: 0, total: 0 })
+    try {
+      const r = await importCuttingLists(cutFile, { overwriteOpenChanges: cutOverwrite }, p => setCutProgress(p))
+      setCutResult(r)
+      setCutOverwrite(false)
+      reloadCuttingData()
+    } catch (e) {
+      setCutError(e.message || String(e))
+    } finally {
+      setCutBusy(false)
+    }
+  }
+
+  const runSteelList = async () => {
+    setSteelListBusy(true); setSteelListError(null); setSteelListResult(null)
+    setSteelListProgress({ stage: 'reading', current: 0, total: 0 })
+    try {
+      const r = await importSteelList(steelListFile, p => setSteelListProgress(p))
+      setSteelListResult(r)
+      reloadCuttingData()
+    } catch (e) {
+      setSteelListError(e.message || String(e))
+    } finally {
+      setSteelListBusy(false)
+    }
+  }
+
   return (
     <div className="app">
       <style>{styles}</style>
@@ -574,6 +682,43 @@ export default function ImportScreen() {
             error={steelError}
             canModify={canModify}
           />
+          <ImportCard
+            title="Cutting Lists"
+            description="Cutting list export from Access: Item (the furniture product code), PartDescription, LMQ, cLength, qLength, ProductCode (the steel code), Note, Process, PriorityS. Each product in the file gets its whole cutting list replaced; products not in the file are left alone."
+            icon={<Scissors size={20} strokeWidth={1.8} />}
+            accent="steel"
+            kind="cutting"
+            busy={cutBusy}
+            file={cutFile}
+            setFile={setCutFile}
+            onRun={runCutting}
+            progress={cutProgress}
+            result={cutResult}
+            error={cutError}
+            canModify={canModify}
+          >
+            <label className="imp-opt">
+              <input type="checkbox" checked={cutOverwrite} onChange={(e) => setCutOverwrite(e.target.checked)} />
+              <span>Also replace products that still have app changes not copied into Access. Those app edits will be overwritten. They stay listed on Cutting Changes.</span>
+            </label>
+          </ImportCard>
+          {isBoss && (
+            <ImportCard
+              title="Steel List & Prices"
+              description="Steel list from Access: Code, Description, Waist, kg/m, m2/m, Price (quoted per meter), Cost (real cost per meter). Adds new codes and updates existing ones; never removes any. Prices are visible to the Boss only."
+              icon={<Coins size={20} strokeWidth={1.8} />}
+              accent="steel"
+              kind="steellist"
+              busy={steelListBusy}
+              file={steelListFile}
+              setFile={setSteelListFile}
+              onRun={runSteelList}
+              progress={steelListProgress}
+              result={steelListResult}
+              error={steelListError}
+              canModify={isBoss}
+            />
+          )}
         </div>
       </main>
     </div>
